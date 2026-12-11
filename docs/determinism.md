@@ -546,6 +546,24 @@ equal) before launch.
 A card pin (`qr_entropy_card`) travels the same way. Its bytes are used only
 when `device_id` equals the pin.
 
+**The raw reference and replay.** A raw request may name a reference
+(`qr_reference`: `ideal`, `frozen` or `sliding`; see Qbert0G's
+`docs/INSTRUMENT.md`). The amplifier then computes
+`u = Phi((sample_mean - ref_mean) / ref_se)` with the mean and standard error
+the server applied, and every token record and token log row carries
+`sample_mean`, `ref_mean` and `ref_se`, so `u` is always reproducible **from
+the record**. Whether it is reproducible **by generating again** depends on
+the reference:
+
+| Reference | `u` from the record | `u` by generating again |
+|---|---|---|
+| `ideal` | yes | yes, for the same bytes (a keyed control, or the in-engine seeded source) |
+| `frozen` | yes | yes, for the same bytes and the same fingerprint file (`ref_fingerprint`) |
+| `sliding` | yes | **no**: the window is every earlier read of the card, by any client, so a second run meets a different window. The record is the replay |
+
+A keyed control behind a tracked source keeps its keyed bytes under any
+reference; with `sliding`, only its `u` moves with the window.
+
 ### 5.4 Chatbot lane rules (qr-llm-owui)
 
 1. Add `deterministic_prng` to the Filter's `UserValves.preset` choices; when it

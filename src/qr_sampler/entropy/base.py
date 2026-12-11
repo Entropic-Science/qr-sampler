@@ -10,6 +10,7 @@ abstract members: ``name``, ``is_available``, ``get_random_bytes()``, and
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
@@ -153,8 +154,29 @@ def confirmation_problem(ctx: DrawContext, meta: ByteMeta) -> str | None:
         )
     if ctx.device and meta.device_id != ctx.device:
         return f"card {ctx.device!r} was pinned but {meta.device_id!r} served"
-    if ctx.reference in CONFIRMED_REFERENCES and not meta.ref_applied:
-        return f"reference {ctx.reference!r} was asked but the server applied none"
+    if ctx.reference in CONFIRMED_REFERENCES:
+        return _reference_problem(ctx.reference, meta)
+    return None
+
+
+def _reference_problem(asked: str, meta: ByteMeta) -> str | None:
+    """Why *meta* does not confirm the raw reference *asked*, or ``None``.
+
+    The server must report what it applied: the reference asked, or
+    ``frozen`` for ``sliding`` (the cold start, before its window is full),
+    with a finite mean and a positive finite standard error, because those
+    two numbers turn the draw into ``u``.
+    """
+    applied = meta.ref_applied
+    if not applied:
+        return f"reference {asked!r} was asked but the server applied none"
+    if applied != asked and not (asked == "sliding" and applied == "frozen"):
+        return f"reference {asked!r} was asked but the server applied {applied!r}"
+    if not (math.isfinite(meta.ref_mean) and math.isfinite(meta.ref_se) and meta.ref_se > 0.0):
+        return (
+            f"reference {applied!r} came with mean {meta.ref_mean!r} and standard "
+            f"error {meta.ref_se!r}, which cannot set u"
+        )
     return None
 
 

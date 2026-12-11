@@ -484,6 +484,30 @@ What to know before choosing this option:
 - Both arms are skewed the same way, so the sampler behaves more greedily than its temperature suggests in both. The comparison is fair, but neither arm samples from the distribution the temperature strategy intends.
 - The control can also be AES-conditioned (`aes128` applies to it like to any gRPC source), which gives a third arm: conditioned pseudo-random bytes from the same pipeline.
 
+### The raw reference (`qr_reference`)
+
+A raw draw names what its byte mean is compared with. `ideal` (the default) is the fair byte, 127.5 with the uniform-byte spread, exactly as before the key existed. `frozen` is the serving card's characterised baseline; `sliding` is the card's own recent draws. The entropy server computes both and sends the mean and standard error it applied, and the `zscore_mean` amplifier turns the draw into `u = Phi((sample_mean - ref_mean) / ref_se)`.
+
+> A frozen baseline sees a sustained push, and it also reads the card's drift as a push. A sliding baseline removes drift, and with it any push that lasts longer than the window.
+
+What the statistic is, how each reference is computed, how the window is chosen and when a card is characterised again is described once, in Qbert0G's [`docs/INSTRUMENT.md`](https://github.com/Entropic-Science/Qbert0G/blob/main/docs/INSTRUMENT.md).
+
+On the qr-sampler side:
+
+```json
+{"extra_args": {
+  "qr_entropy_source_type": "quantum_grpc",
+  "qr_conditioning_mode": "raw",
+  "qr_reference": "sliding",
+  "qr_signal_amplifier_type": "zscore_mean",
+  "qr_zscore_calibration_samples": 0
+}}
+```
+
+- `frozen` and `sliding` are refused unless the mode is `raw`, the source is gRPC-backed, the amplifier is `zscore_mean`, calibration is 0, and `qr_population_mean` and `qr_population_std` are at their defaults.
+- The bytes are used only when the server reports the reference it applied. `sliding` asked and `frozen` applied is accepted: it is the cold start, before the server's window is full, and the record says so. Any other answer (none applied, the other one applied, an unusable standard error) gives a labelled fallback token, compared with the ideal byte.
+- Every raw token from a source the server tracks records both `z_frozen` and `z_sliding`, whichever drove the sampling, so a study can be read under the other reference afterwards. See [Per-request token log](#per-request-token-log) for the fields.
+
 AES-128 is the mode the Entropic Science applications use by default (qr-llm-api, qr-llm-owui, qr-llm-evals). The matched control is available here and in Qbert0G for experiments that must keep the raw bytes; qr-llm-evals does not offer it.
 
 ## Presets
@@ -622,12 +646,19 @@ line, one line per token:
 | `sample_mean`, `sample_count` | The mean of the bytes the draw was made of, and how many there were (`null` on the server-draw path) |
 | `entropy_device` | The card or control that served the bytes, as the entropy server reported it (`null` when it reported none, and on a fallback token) |
 | `keying` | How a server control keyed the block: `seed`, `reply` or `nonce` (`null` for a card and on a fallback token) |
+| `ref_kind`, `ref_applied` | The raw reference asked for (`ideal`, `frozen`, `sliding`) and the one that drove `u` (`sliding` asked and `frozen` applied is the cold start) |
+| `ref_mean`, `ref_se` | The mean and standard error `u` was computed with: `u = Phi((sample_mean - ref_mean) / ref_se)`, clamped |
+| `z_frozen`, `z_sliding` | The server's `z` of this draw against the card's frozen baseline and against its sliding window, whichever drove the sampling (`null` where the server sent none) |
+| `ref_fingerprint`, `ref_window`, `ref_fill` | The hash of the fingerprint, the server's window length W, and the draws in the window for this draw |
 | `timestamp_ns` | When sampling of the token began |
 
 The first line also has `entropy_source_used` and `top_entries`: the candidates
 after temperature and truncation as `[token_id, probability]` pairs, most
 probable first, cut at the smallest set holding 0.9995 of the probability. Later
-lines leave the candidate list out, which keeps a line under about 350 bytes.
+lines leave the candidate list out, which keeps a line under about 650 bytes.
+
+The reference fields are on every row of a byte-path token. A fallback token's
+row, and a row on the server-draw path, has none of them.
 
 The log never changes sampling. The two keys are not part of the configuration,
 so a logged request has the same config hash and draws the same tokens as the
@@ -675,6 +706,7 @@ Environment-only settings (read outside the config model):
 | `QR_TOP_P` | `qr_top_p` | `1.0` | Nucleus sampling threshold (`1.0` disables) |
 | `QR_MIN_P_BASE` | `qr_min_p_base` | `0.0` | Static min-p floor (`0.0` = strict no-op; strategy-emitted per-token min-p always wins) |
 | `QR_TRUNCATE_FIRST` | `qr_truncate_first` | `false` | Min-p on the raw distribution before temperature (truncate-first families) |
+| `QR_REFERENCE` | `qr_reference` | `ideal` | Raw reference: `ideal` (the fair byte), `frozen` (the card's characterised baseline) or `sliding` (the card's recent draws). The last two are applied by the entropy server and need `raw`, a gRPC source, `zscore_mean` and calibration 0 (see [The raw reference](#the-raw-reference-qr_reference)) |
 | `QR_ENTROPY_CARD` | `qr_entropy_card` | *(empty)* | Card pin: the device id that must serve every draw of the request (gRPC sources only). The bytes are used only when the server reports that card; otherwise the token is a labelled fallback |
 | — | `qr_seed` | none | Deterministic-lane seed. On `seeded_prng` it keys the in-engine source; on a gRPC source (`quantum_grpc` or a named instance) it is sent to the server as a control seed and the bytes are used only when the server reports `keying: seed` (see `docs/determinism.md` §5.3.1) |
 | `QR_BYPASS` | `qr_bypass` | `false` | Skip the qr pipeline; engine-native sampling for this request |

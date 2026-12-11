@@ -230,9 +230,10 @@ class TestResolveConfig:
                 # Validated choices; a non-default mode needs a gRPC source:
                 # covered by tests/test_conditioning.py instead.
                 continue
-            if field_name == "entropy_card":
-                # A card pin needs a gRPC-backed source: covered by
-                # tests/test_draw_context.py instead.
+            if field_name in ("entropy_card", "reference"):
+                # A card pin and a server reference need a gRPC-backed
+                # source: covered by tests/test_draw_context.py and
+                # tests/test_amplification/test_reference.py instead.
                 continue
             key = f"qr_{field_name}"
             # Use a value that's different from default
@@ -449,6 +450,7 @@ class TestFieldSets:
                 "conditioning_key",
                 "conditioning_discard_bits",
                 "entropy_card",
+                "reference",
                 "temperature_strategy",
                 "fixed_temperature",
                 "edt_base_temp",

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from qr_sampler.amplification.base import AmplificationResult, SignalAmplifier
+from qr_sampler.amplification.base import AmplificationResult, Reference, SignalAmplifier
 from qr_sampler.exceptions import SignalAmplificationError
 
 if TYPE_CHECKING:
@@ -102,18 +102,23 @@ class ECDFAmplifier(SignalAmplifier):
             float(self._sorted_means[-1]),
         )
 
-    def amplify(self, raw_bytes: bytes) -> AmplificationResult:
+    def amplify(self, raw_bytes: bytes, reference: Reference | None = None) -> AmplificationResult:
         """Convert raw entropy bytes into a uniform float via ECDF lookup.
 
         Args:
             raw_bytes: Raw entropy bytes from an entropy source.
+            reference: Must be ``None``: the ECDF is its own baseline, and the
+                config refuses a raw reference with this amplifier.
 
         Returns:
             AmplificationResult with u in (eps, 1-eps) and diagnostics.
 
         Raises:
-            SignalAmplificationError: If not calibrated or raw_bytes is empty.
+            SignalAmplificationError: If not calibrated, raw_bytes is empty, or
+                a reference was given.
         """
+        if reference is not None:
+            raise SignalAmplificationError("the ECDF amplifier takes no raw reference")
         if not self._calibrated:
             raise SignalAmplificationError(
                 "ECDF amplifier has not been calibrated. Call calibrate() first."

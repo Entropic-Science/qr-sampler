@@ -9,6 +9,7 @@ without it.
 from __future__ import annotations
 
 import json
+import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -40,6 +41,21 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 REQUEST_ID = "run_ab12/qrng/card:0007"
+
+#: The raw-reference keys of a row (spec 5.6).
+_REF_KEYS = frozenset(
+    {
+        "ref_kind",
+        "ref_applied",
+        "ref_mean",
+        "ref_se",
+        "z_frozen",
+        "z_sliding",
+        "ref_fingerprint",
+        "ref_window",
+        "ref_fill",
+    }
+)
 SEED = 20261121
 
 
@@ -247,6 +263,70 @@ class TestRows:
         later = sober_row(1, _record(top_entries=entries))
         assert "top_entries" not in later and "entropy_source_used" not in later
 
+    def test_a_row_carries_its_raw_reference(self) -> None:
+        row = sober_row(
+            4,
+            _record(
+                sample_mean=125.31041666666667,
+                sample_count=4800,
+                entropy_device="dragonfly-0",
+                ref_kind="sliding",
+                ref_applied="sliding",
+                ref_mean=125.20123456789,
+                ref_se=0.6512345678,
+                z_frozen=-0.312345678,
+                z_sliding=0.168,
+                ref_fingerprint="ab" * 32,
+                ref_window=4096,
+                ref_fill=4096,
+            ),
+        )
+        assert {k: row[k] for k in _REF_KEYS} == {
+            "ref_kind": "sliding",
+            "ref_applied": "sliding",
+            "ref_mean": 125.20123456789,  # exact, not rounded
+            "ref_se": 0.6512345678,
+            "z_frozen": -0.312345678,
+            "z_sliding": 0.168,
+            "ref_fingerprint": "ab" * 32,
+            "ref_window": 4096,
+            "ref_fill": 4096,
+        }
+
+    def test_u_is_recomputed_from_the_row_alone(self) -> None:
+        """Acceptance 11: both z values are in the row, and u follows from it."""
+        sample_mean, ref_mean, ref_se = 125.31041666666667, 125.20123456789, 0.6512345678
+        z = (sample_mean - ref_mean) / ref_se
+        u = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+        row = json.loads(
+            json.dumps(
+                sober_row(
+                    4,
+                    _record(
+                        u_value=u,
+                        sample_mean=sample_mean,
+                        sample_count=4800,
+                        ref_kind="frozen",
+                        ref_applied="frozen",
+                        ref_mean=ref_mean,
+                        ref_se=ref_se,
+                        z_frozen=z,
+                        z_sliding=0.1,
+                        ref_fingerprint="cd" * 32,
+                        ref_window=4096,
+                        ref_fill=12,
+                    ),
+                )
+            )
+        )
+        recomputed_z = (row["sample_mean"] - row["ref_mean"]) / row["ref_se"]
+        assert 0.5 * (1.0 + math.erf(recomputed_z / math.sqrt(2.0))) == row["u_value"]
+        assert row["z_frozen"] is not None and row["z_sliding"] is not None
+
+    def test_a_fallback_row_has_no_reference_keys(self) -> None:
+        row = sober_row(1, _record(entropy_is_fallback=True))
+        assert not _REF_KEYS & set(row)
+
     def test_candidates_are_cut_at_the_mass_and_at_the_limit(self) -> None:
         tail = [(i, 0.0001) for i in range(100, 110)]
         entries = [(1, 0.9), (2, 0.099), *tail]
@@ -389,7 +469,7 @@ class TestAdapter:
         assert first["token_id"] in {token for token, _ in first["top_entries"]}
         assert all("top_entries" not in row for row in rest)
         # twenty tokens fit in a few kilobytes
-        assert log_path(tmp_path, REQUEST_ID).stat().st_size < 20 * 300 + 2000
+        assert log_path(tmp_path, REQUEST_ID).stat().st_size < 20 * 550 + 2000
 
     def test_a_row_discarded_during_prefill_is_replaced(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -74,6 +74,17 @@ class TokenSamplingRecord:
             entropy server reported it.
         keying: How a server control keyed the block (``seed``, ``reply``,
             ``nonce``).
+        ref_kind: The raw reference the request asked for (``ideal``,
+            ``frozen``, ``sliding``).
+        ref_applied: The reference that drove this token's ``u``
+            (``sliding`` asked and ``frozen`` applied is the cold start).
+        ref_mean: The mean ``z`` was computed with.
+        ref_se: The standard error ``z`` was computed with.
+        z_frozen: The server's ``z`` against the card's frozen baseline.
+        z_sliding: The server's ``z`` against its sliding window.
+        ref_fingerprint: SHA-256 of the fingerprint behind ``z_frozen``.
+        ref_window: The server's window length W.
+        ref_fill: Draws in the window for this draw.
     """
 
     # Timing
@@ -170,3 +181,22 @@ class TokenSamplingRecord:
     # always for a token the local fallback source served.
     entropy_device: str | None = field(default=None)
     keying: str | None = field(default=None)
+
+    # The raw reference (spec 5.6, R34). ``ref_kind`` is what was asked,
+    # ``ref_applied`` what drove ``u``; ``ref_mean`` / ``ref_se`` are the
+    # numbers ``u = Phi((sample_mean - ref_mean) / ref_se)`` was computed
+    # with, so ``u`` can be recomputed from the record. ``z_frozen``,
+    # ``z_sliding``, ``ref_fingerprint``, ``ref_window`` and ``ref_fill`` are
+    # what the entropy server reported for a raw read of a source it tracks,
+    # whichever reference was asked (``None`` where it sent none;
+    # ``z_sliding`` also while its window is empty). A token served by the
+    # local fallback source, or on the server-draw path, carries none of them.
+    ref_kind: str | None = field(default=None)
+    ref_applied: str | None = field(default=None)
+    ref_mean: float | None = field(default=None)
+    ref_se: float | None = field(default=None)
+    z_frozen: float | None = field(default=None)
+    z_sliding: float | None = field(default=None)
+    ref_fingerprint: str | None = field(default=None)
+    ref_window: int | None = field(default=None)
+    ref_fill: int | None = field(default=None)

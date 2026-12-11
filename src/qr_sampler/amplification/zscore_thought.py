@@ -31,7 +31,7 @@ import numpy as np
 from qr_sampler.amplification.zscore import ZScoreMeanAmplifier
 
 if TYPE_CHECKING:
-    from qr_sampler.amplification.base import AmplificationResult
+    from qr_sampler.amplification.base import AmplificationResult, Reference
     from qr_sampler.config import QRSamplerConfig
 
 _SQRT2 = math.sqrt(2.0)
@@ -72,7 +72,7 @@ class ZScoreThoughtAmplifier(ZScoreMeanAmplifier):
         self._thought_sum = 0
         self._thought_count = 0
 
-    def amplify(self, raw_bytes: bytes) -> AmplificationResult:
+    def amplify(self, raw_bytes: bytes, reference: Reference | None = None) -> AmplificationResult:
         """Amplify one buffer (byte-identical to ZScoreMeanAmplifier) and fold.
 
         The returned result is exactly what :meth:`ZScoreMeanAmplifier.amplify`
@@ -81,6 +81,9 @@ class ZScoreThoughtAmplifier(ZScoreMeanAmplifier):
 
         Args:
             raw_bytes: Raw entropy bytes from an entropy source.
+            reference: Passed to :meth:`ZScoreMeanAmplifier.amplify`
+                unchanged (the config allows a raw reference with
+                ``zscore_mean`` only, so in practice it is ``None``).
 
         Returns:
             AmplificationResult with u in (eps, 1-eps) and diagnostics.
@@ -89,7 +92,7 @@ class ZScoreThoughtAmplifier(ZScoreMeanAmplifier):
             SignalAmplificationError: If raw_bytes is empty. (Nothing is folded
                 when the parent raises, since the raise precedes the fold.)
         """
-        result = super().amplify(raw_bytes)
+        result = super().amplify(raw_bytes, reference)
 
         # Fold this call's exact byte statistics into the thought accumulator.
         # uint8 sums auto-promote to a wide platform integer, so no overflow.

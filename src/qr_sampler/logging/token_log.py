@@ -20,6 +20,14 @@ server reported it) and ``keying`` (how a server control keyed the block:
 ``seed``, ``reply`` or ``nonce``). The last two are ``null`` when the server
 reported nothing, and always on a fallback token.
 
+A byte-path token that was not a fallback also carries its raw reference:
+``ref_kind`` (asked), ``ref_applied`` (what drove ``u``), ``ref_mean`` and
+``ref_se`` (the numbers ``u = Phi((sample_mean - ref_mean) / ref_se)`` was
+computed with, so ``u`` can be recomputed from the row alone), ``z_frozen``
+and ``z_sliding`` (both, whichever drove the sampling; ``null`` where the
+server sent none), ``ref_fingerprint``, ``ref_window`` and ``ref_fill``. A
+fallback token's row carries none of these keys.
+
 The first token's row (``token_index`` 0) also carries ``entropy_source_used``
 and ``top_entries``: the candidates after temperature and truncation as
 ``[token_id, probability]`` pairs in descending probability, cut at the
@@ -134,6 +142,18 @@ def sober_row(token_index: int, record: TokenSamplingRecord) -> dict[str, Any]:
         "entropy_device": record.entropy_device,
         "keying": record.keying,
     }
+    if record.ref_kind is not None:
+        # Absent on a fallback token and on the server-draw path.
+        row["ref_kind"] = record.ref_kind
+        row["ref_applied"] = record.ref_applied
+        # Exact, not rounded: with sample_mean they are what u came from.
+        row["ref_mean"] = None if record.ref_mean is None else float(record.ref_mean)
+        row["ref_se"] = None if record.ref_se is None else float(record.ref_se)
+        row["z_frozen"] = None if record.z_frozen is None else float(record.z_frozen)
+        row["z_sliding"] = None if record.z_sliding is None else float(record.z_sliding)
+        row["ref_fingerprint"] = record.ref_fingerprint
+        row["ref_window"] = record.ref_window
+        row["ref_fill"] = record.ref_fill
     if record.conditioning is not None:
         # Present only on conditioned tokens, so a raw request's rows keep
         # their exact shape.

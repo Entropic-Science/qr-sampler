@@ -18,6 +18,7 @@ Pins spec sections 2.3-2.5, 6.1 and 8.3 on the qr-sampler side:
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -127,9 +128,20 @@ class TestConfirmationRules:
         assert confirmation_problem(DrawContext(reference="frozen"), EMPTY_BYTE_META) is not None
         assert confirmation_problem(DrawContext(reference="sliding"), EMPTY_BYTE_META) is not None
         # sliding asked, frozen applied: the cold start, accepted.
-        cold = ByteMeta(ref_applied="frozen")
+        cold = ByteMeta(ref_applied="frozen", ref_mean=125.2, ref_se=0.65)
         assert confirmation_problem(DrawContext(reference="sliding"), cold) is None
+        assert confirmation_problem(DrawContext(reference="frozen"), cold) is None
         assert confirmation_problem(DrawContext(reference="ideal"), EMPTY_BYTE_META) is None
+
+    def test_reference_must_be_the_one_asked_with_a_usable_scale(self) -> None:
+        # frozen asked, sliding applied: not the cold start, refused.
+        swapped = ByteMeta(ref_applied="sliding", ref_mean=125.2, ref_se=0.65)
+        problem = confirmation_problem(DrawContext(reference="frozen"), swapped)
+        assert problem is not None and "'sliding'" in problem
+        # The mean and standard error set u: a zero or non-finite one is refused.
+        for mean, se in ((125.2, 0.0), (125.2, -1.0), (125.2, math.nan), (math.inf, 0.65)):
+            bad = ByteMeta(ref_applied="sliding", ref_mean=mean, ref_se=se)
+            assert confirmation_problem(DrawContext(reference="sliding"), bad) is not None
 
     def test_plain_context_needs_nothing(self) -> None:
         assert confirmation_problem(PLAIN_CONTEXT, EMPTY_BYTE_META) is None

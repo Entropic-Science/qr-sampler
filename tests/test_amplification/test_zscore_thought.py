@@ -19,7 +19,7 @@ from qr_sampler.amplification.zscore_thought import ZScoreThoughtAmplifier
 from qr_sampler.config import QRSamplerConfig
 from qr_sampler.exceptions import SignalAmplificationError
 
-_DIAGNOSTIC_KEYS = {"sample_mean", "z_score", "sem", "sample_count"}
+_DIAGNOSTIC_KEYS = {"sample_mean", "z_score", "sem", "ref_mean", "sample_count"}
 _AGGREGATE_KEYS = {"sample_mean", "z_score", "sem", "sample_count", "bias", "u"}
 
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar
 
-from qr_sampler.amplification.base import AmplificationResult, SignalAmplifier
+from qr_sampler.amplification.base import AmplificationResult, Reference, SignalAmplifier
 from qr_sampler.exceptions import SignalAmplificationError
 
 if TYPE_CHECKING:
@@ -44,7 +44,7 @@ class ServerDrawAmplifier(SignalAmplifier):
         """
         del config
 
-    def amplify(self, raw_bytes: bytes) -> AmplificationResult:
+    def amplify(self, raw_bytes: bytes, reference: Reference | None = None) -> AmplificationResult:
         """Always raises — the server-draw amplifier has no local path.
 
         Raises:

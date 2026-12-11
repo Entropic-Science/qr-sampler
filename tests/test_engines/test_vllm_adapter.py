@@ -1045,3 +1045,223 @@ class TestEntropySourceInstances:
                 os.environ.pop("QR_PREINIT_ENTROPY_SOURCES", None)
             else:
                 os.environ["QR_PREINIT_ENTROPY_SOURCES"] = old_env
+
+
+# ---------------------------------------------------------------------------
+# The raw reference (qr_reference): from the server's reply to the token record
+# ---------------------------------------------------------------------------
+
+#: The draw every fake reference server serves: 4,800 bytes with mean 125.25.
+_REF_DRAW = bytes([125, 125, 125, 126]) * 1200
+_REF_MEAN = 125.25
+
+
+class _ReferenceServerSource:
+    """Plays a Qbert0G source that tracks its card (spec 5.5).
+
+    Every raw read reports the statistic and both ``z`` values; a ``frozen``
+    or ``sliding`` request is answered with the reference ``applied`` (``""``
+    plays a server that applies none). The bytes pass the real confirmation
+    check of spec 2.4, as ``QuantumGrpcSource`` does.
+    """
+
+    supports_conditioning = True
+
+    def __init__(self, *, applied: str | None = None, fill: int = 4096) -> None:
+        self.applied = applied
+        self.fill = fill
+        self.contexts: list[Any] = []
+
+    @property
+    def name(self) -> str:
+        return "quantum_grpc"
+
+    @property
+    def is_available(self) -> bool:
+        return True
+
+    def get_random_bytes(self, n: int, **_kwargs: Any) -> bytes:
+        return _REF_DRAW[:n]
+
+    def get_bytes(self, n: int, ctx: Any = None, ticket: Any | None = None) -> tuple[bytes, Any]:
+        from qr_sampler.entropy.base import ByteMeta, require_confirmations
+
+        self.contexts.append(ctx)
+        asked = ctx.reference if ctx is not None else ""
+        applied = (asked if self.applied is None else self.applied) if asked else ""
+        meta = ByteMeta(
+            device_id="dragonfly-0",
+            api_level=2,
+            ref_applied=applied,
+            ref_stat=_REF_MEAN,
+            ref_mean=125.1 if applied == "sliding" else 125.2,
+            ref_se=0.66 if applied == "sliding" else 0.65 if applied else 0.0,
+            z_frozen=(_REF_MEAN - 125.2) / 0.65,
+            z_sliding=(_REF_MEAN - 125.1) / 0.66,
+            has_sliding=self.fill > 0,
+            ref_fingerprint_sha256="f0" * 32,
+            ref_window_draws=4096,
+            ref_window_fill=self.fill,
+            ref_window_bytes=self.fill * 12800,
+        )
+        require_confirmations(ctx, meta, self.name)
+        return _REF_DRAW[:n], meta
+
+    def prefetch_bytes(self, n: int, nonce: int | None = None, ctx: Any = None) -> Any | None:
+        return None
+
+    def release_reply(self, ctx: Any) -> bool:
+        return False
+
+    def close(self) -> None:
+        pass
+
+
+def _reference_adapter(source: _ReferenceServerSource) -> VLLMAdapter:
+    """An adapter whose ``quantum_grpc`` pipeline reads *source* behind a fallback."""
+    from qr_sampler.entropy.fallback import FallbackEntropySource
+    from qr_sampler.entropy.system import SystemEntropySource
+
+    adapter = _make_adapter(entropy_prefetch="false", sample_count="4800")
+    base = adapter._pipeline
+    adapter._pipelines["quantum_grpc"] = SamplingPipeline(
+        entropy_source=FallbackEntropySource(source, SystemEntropySource()),  # type: ignore[arg-type]
+        amplifier=base.amplifier,
+        strategy=base.strategy,
+        selector=base._selector,
+        sampling_logger=base.sampling_logger,
+        config=base.default_config,
+    )
+    return adapter
+
+
+def _sample_one(source: _ReferenceServerSource, **extra: Any) -> Any:
+    adapter = _reference_adapter(source)
+    try:
+        params = MockSamplingParams(extra_args={"qr_entropy_source_type": "quantum_grpc", **extra})
+        adapter.update_state(
+            MockBatchUpdate(added=[MockAddedRequest(req_index=0, sampling_params=params)])
+        )
+        return adapter._sample_row(0, np.linspace(0.0, 0.5, 10, dtype=np.float32)).record
+    finally:
+        adapter.close()
+
+
+def _phi(z: float) -> float:
+    import math
+
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+class TestRawReference:
+    def test_frozen_drives_u_with_the_servers_mean_and_se(self) -> None:
+        source = _ReferenceServerSource()
+        record = _sample_one(source, qr_reference="frozen")
+        assert source.contexts[0].reference == "frozen"
+        assert not record.entropy_is_fallback
+        assert record.ref_kind == "frozen" and record.ref_applied == "frozen"
+        assert (record.ref_mean, record.ref_se) == (125.2, 0.65)
+        assert record.u_value == _phi((_REF_MEAN - 125.2) / 0.65)
+        # Both z values, whichever drove the sampling (R34).
+        assert record.z_frozen == (_REF_MEAN - 125.2) / 0.65
+        assert record.z_sliding == (_REF_MEAN - 125.1) / 0.66
+        assert record.ref_fingerprint == "f0" * 32
+        assert (record.ref_window, record.ref_fill) == (4096, 4096)
+
+    def test_sliding_drives_u_with_the_window(self) -> None:
+        record = _sample_one(_ReferenceServerSource(), qr_reference="sliding")
+        assert record.ref_kind == "sliding" and record.ref_applied == "sliding"
+        assert record.u_value == _phi((_REF_MEAN - 125.1) / 0.66)
+
+    def test_u_is_recomputed_from_the_record_alone(self) -> None:
+        """Acceptance 11, for each reference, through the engine."""
+        for reference in ("ideal", "frozen", "sliding"):
+            record = _sample_one(_ReferenceServerSource(), qr_reference=reference)
+            z = (record.sample_mean - record.ref_mean) / record.ref_se
+            assert _phi(z) == record.u_value, reference
+            assert record.z_frozen is not None and record.z_sliding is not None
+
+    def test_ideal_is_todays_draw(self) -> None:
+        import math
+
+        source = _ReferenceServerSource()
+        record = _sample_one(source)
+        # ideal asks the server for nothing: the request is what it was.
+        assert source.contexts[0].reference == ""
+        assert record.ref_kind == "ideal" and record.ref_applied == "ideal"
+        sem = (255.0 / math.sqrt(12.0)) / math.sqrt(4800)
+        assert record.ref_mean == 127.5 and record.ref_se == sem
+        assert record.u_value == _phi((_REF_MEAN - 127.5) / sem)
+        # The server's statistic of the raw read is still kept.
+        assert record.z_frozen is not None and record.z_sliding is not None
+
+    def test_cold_start_is_accepted_and_recorded(self) -> None:
+        source = _ReferenceServerSource(applied="frozen", fill=37)
+        record = _sample_one(source, qr_reference="sliding")
+        assert not record.entropy_is_fallback
+        assert record.ref_kind == "sliding" and record.ref_applied == "frozen"
+        assert record.u_value == _phi((_REF_MEAN - 125.2) / 0.65)
+        assert record.ref_fill == 37 and record.ref_fill < record.ref_window
+
+    def test_an_empty_window_has_no_sliding_z(self) -> None:
+        record = _sample_one(
+            _ReferenceServerSource(applied="frozen", fill=0), qr_reference="sliding"
+        )
+        assert record.ref_applied == "frozen"
+        assert record.z_sliding is None and record.z_frozen is not None
+
+    @pytest.mark.parametrize("reference", ["frozen", "sliding"])
+    def test_a_missing_confirmation_is_a_labelled_fallback(self, reference: str) -> None:
+        record = _sample_one(_ReferenceServerSource(applied=""), qr_reference=reference)
+        assert record.entropy_is_fallback
+        assert record.entropy_source_used == "system"
+        for name in (
+            "ref_kind",
+            "ref_applied",
+            "ref_mean",
+            "ref_se",
+            "z_frozen",
+            "z_sliding",
+            "ref_fingerprint",
+            "ref_window",
+            "ref_fill",
+        ):
+            assert getattr(record, name) is None, name
+
+    def test_frozen_asked_and_sliding_applied_is_a_fallback(self) -> None:
+        record = _sample_one(_ReferenceServerSource(applied="sliding"), qr_reference="frozen")
+        assert record.entropy_is_fallback and record.ref_kind is None
+
+    def test_a_fallback_row_in_the_token_log_has_no_reference_keys(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import json
+
+        monkeypatch.setenv("QR_TOKEN_LOG_DIR", str(tmp_path))
+        _sample_one(
+            _ReferenceServerSource(applied=""),
+            qr_reference="frozen",
+            qr_request_id="fb",
+            qr_token_log=True,
+        )
+        _sample_one(
+            _ReferenceServerSource(),
+            qr_reference="frozen",
+            qr_request_id="ok",
+            qr_token_log=True,
+        )
+        (fallback_row,) = [json.loads(x) for x in (tmp_path / "fb.jsonl").read_text().splitlines()]
+        (row,) = [json.loads(x) for x in (tmp_path / "ok.jsonl").read_text().splitlines()]
+        assert fallback_row["entropy_is_fallback"]
+        assert not {k for k in fallback_row if k.startswith(("ref_", "z_"))}
+        assert row["ref_kind"] == "frozen" and row["ref_fingerprint"] == "f0" * 32
+        z = (row["sample_mean"] - row["ref_mean"]) / row["ref_se"]
+        assert _phi(z) == row["u_value"]
+
+    def test_the_reference_is_refused_on_a_source_without_a_server(self) -> None:
+        adapter = _make_adapter()
+        try:
+            with pytest.raises(ConfigValidationError, match="gRPC entropy server"):
+                adapter.validate_params(MockSamplingParams(extra_args={"qr_reference": "frozen"}))
+        finally:
+            adapter.close()

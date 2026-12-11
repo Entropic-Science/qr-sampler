@@ -39,6 +39,14 @@ _PER_REQUEST: dict[str, Any] = {"per_request": True}
 #: cannot reproduce ``u`` from the bytes and are excluded.
 DETERMINISTIC_LANE_AMPLIFIERS: frozenset[str] = frozenset({"zscore_mean", "zscore_thought"})
 
+#: The raw references a request may name (``qr_reference``, spec 5.3).
+#: ``ideal`` compares the draw with the fair byte, as before the field
+#: existed; ``frozen`` and ``sliding`` are applied by the entropy server.
+REFERENCES: tuple[str, ...] = ("ideal", "frozen", "sliding")
+
+#: The references the entropy server applies and must confirm.
+SERVER_REFERENCES: frozenset[str] = frozenset({"frozen", "sliding"})
+
 #: Temperature strategies structurally incompatible with a seeded request:
 #: ``coherence_gate`` boosts on live server-computed cross-device coherence,
 #: which is unreproducible by construction.
@@ -486,6 +494,25 @@ class QRSamplerConfig(BaseSettings):
             "choose. Sent in each EntropyRequest; the bytes are used only "
             "when the server reports that card served them, else the token "
             "is a labelled fallback. Needs a gRPC-backed source."
+        ),
+        json_schema_extra=_PER_REQUEST,
+    )
+
+    # --- Raw reference (per-request overridable) ---
+
+    reference: str = Field(
+        default="ideal",
+        description=(
+            "Raw reference (qr_reference): what a raw draw's byte mean is "
+            "compared with. 'ideal' (default) is the fair byte, 127.5 with "
+            "the uniform-byte spread, as before this field existed. 'frozen' "
+            "is the serving card's characterised baseline and 'sliding' its "
+            "own recent draws; both are applied by the entropy server, which "
+            "sends the mean and standard error it used. 'sliding' is served "
+            "with 'frozen' until the server's window is full (cold start). "
+            "'frozen' and 'sliding' need conditioning_mode='raw', a "
+            "gRPC-backed source, the 'zscore_mean' amplifier, calibration 0 "
+            "and the default population_mean and population_std."
         ),
         json_schema_extra=_PER_REQUEST,
     )
@@ -1083,6 +1110,54 @@ class QRSamplerConfig(BaseSettings):
                 f"conditioning_mode='aes128' is applied by a gRPC entropy "
                 f"server; entropy_source_type={self.entropy_source_type!r} cannot "
                 "apply it."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_reference(self) -> QRSamplerConfig:
+        """Cross-validate the raw reference (spec 5.6).
+
+        ``frozen`` and ``sliding`` are applied by the entropy server to raw
+        bytes and turned into ``u`` by the ``zscore_mean`` amplifier, so they
+        need all of: raw conditioning, a gRPC-backed source, that amplifier,
+        no calibration draws (they would set a second baseline), and the
+        default population parameters (so one request has one meaning: the
+        server's reference replaces them).
+        """
+        if self.reference not in REFERENCES:
+            raise ConfigValidationError(
+                f"reference={self.reference!r} is not one of {', '.join(REFERENCES)}"
+            )
+        if self.reference not in SERVER_REFERENCES:
+            return self
+        asked = f"reference={self.reference!r}"
+        if self.conditioning_mode != "raw":
+            raise ConfigValidationError(
+                f"{asked} applies to raw draws only (conditioning_mode={self.conditioning_mode!r})."
+            )
+        if not self.is_grpc_backed:
+            raise ConfigValidationError(
+                f"{asked} is applied by a gRPC entropy server; "
+                f"entropy_source_type={self.entropy_source_type!r} has none."
+            )
+        if self.signal_amplifier_type != "zscore_mean":
+            raise ConfigValidationError(
+                f"{asked} needs signal_amplifier_type='zscore_mean' "
+                f"(got {self.signal_amplifier_type!r})."
+            )
+        if self.zscore_calibration_samples != 0:
+            raise ConfigValidationError(
+                f"{asked} needs zscore_calibration_samples=0: calibration "
+                "draws would set a second baseline."
+            )
+        defaults = type(self).model_fields
+        if (
+            self.population_mean != defaults["population_mean"].default
+            or self.population_std != defaults["population_std"].default
+        ):
+            raise ConfigValidationError(
+                f"{asked} replaces the population baseline; leave population_mean "
+                "and population_std at their defaults."
             )
         return self
 
