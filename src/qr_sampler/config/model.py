@@ -475,6 +475,21 @@ class QRSamplerConfig(BaseSettings):
         json_schema_extra=_PER_REQUEST,
     )
 
+    # --- Card pin (per-request overridable) ---
+
+    entropy_card: str = Field(
+        default="",
+        max_length=128,
+        description=(
+            "Card pin (qr_entropy_card): the device id of the card that must "
+            "serve every draw of this request; empty lets the entropy server "
+            "choose. Sent in each EntropyRequest; the bytes are used only "
+            "when the server reports that card served them, else the token "
+            "is a labelled fallback. Needs a gRPC-backed source."
+        ),
+        json_schema_extra=_PER_REQUEST,
+    )
+
     # --- Server-integrated draws (per-request overridable) ---
     # Active only with signal_amplifier_type="server": the entropy server
     # integrates a raw block itself (qr_purity.PurityService) and returns
@@ -1083,17 +1098,31 @@ class QRSamplerConfig(BaseSettings):
         :class:`~qr_sampler.exceptions.ConfigValidationError` (NOT a pydantic
         ``ValidationError``) per the config-surface convention.
 
-        The seed and the ``seeded_prng`` source imply each other: a seed
-        without the keyed source would silently sample QRNG bytes under a
-        determinism label, and the keyed source without a seed has no key.
-        The remaining rules pin every stage that could reintroduce
-        order-dependence or unreproducible state.
+        A seed keys one of two sources: the in-engine ``seeded_prng``
+        source, or a PRNG control behind a gRPC-backed source
+        (``quantum_grpc`` or a named instance of it), which forwards the
+        seed to the entropy server as the control seed; the engine refuses
+        the bytes unless the server reports ``keying == "seed"``. A seed on
+        any other source would sample unkeyed bytes under a determinism
+        label, and ``seeded_prng`` without a seed has no key. The remaining
+        rules pin every stage that could reintroduce order-dependence or
+        unreproducible state, on both routes.
+
+        The card pin is checked here too: it needs a gRPC-backed source.
         """
+        if self.entropy_card and not self.is_grpc_backed:
+            raise ConfigValidationError(
+                f"entropy_card={self.entropy_card!r} pins a card of a gRPC "
+                f"entropy server; entropy_source_type="
+                f"{self.entropy_source_type!r} has none."
+            )
         if self.seed is None and self.entropy_source_type != "seeded_prng":
             return self
-        if self.entropy_source_type != "seeded_prng":
+        if self.entropy_source_type != "seeded_prng" and not self.is_grpc_backed:
             raise ConfigValidationError(
                 f"seed={self.seed} requires entropy_source_type='seeded_prng' "
+                f"or a gRPC-backed source (quantum_grpc or a named instance of "
+                f"it) that forwards it to a server control "
                 f"(got {self.entropy_source_type!r}). Use the "
                 f"'deterministic_prng' preset, which pins the whole "
                 f"deterministic envelope."
@@ -1155,6 +1184,20 @@ class QRSamplerConfig(BaseSettings):
                 stacklevel=2,
             )
         return self
+
+    @property
+    def is_grpc_backed(self) -> bool:
+        """True when ``entropy_source_type`` fetches from a gRPC entropy server.
+
+        That is ``quantum_grpc`` itself or a declared instance of it in
+        ``entropy_source_instances``: the sources whose requests carry the
+        draw context (seed, card pin, reply id, token index).
+        """
+        source = self.entropy_source_type
+        if source == "quantum_grpc":
+            return True
+        spec = self.entropy_source_instances.get(source)
+        return isinstance(spec, dict) and spec.get("type") == "quantum_grpc"
 
     # --- Engine adapter (infrastructure; NOT per-request overridable) ---
 

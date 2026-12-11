@@ -20,13 +20,34 @@ service EntropyService {
 }
 
 message EntropyRequest {
-  int32 bytes_needed = 1;          // Number of random bytes requested
-  int64 sequence_id = 2;           // Correlates request to response in streaming
+  int32  bytes_needed  = 1;   // Number of random bytes requested
+  int64  sequence_id   = 2;   // Correlates request to response in streaming
+  string reply_id      = 3;   // the reply this draw belongs to; "" = none
+  uint32 token_index   = 4;   // position of the token in the reply
+  uint64 seed          = 5;   // control seed (PRNG controls only)
+  bool   has_seed      = 6;
+  string request_class = 7;   // "interactive" | "research"; "" = interactive
+  string reference     = 8;   // "" | "ideal" | "frozen" | "sliding"
+  string device        = 9;   // card pin; "" = the server chooses
+  bool   end_of_reply  = 10;  // releases the reply's card; bytes_needed = 0
 }
 
 message EntropyResponse {
-  bytes data = 1;                  // Random bytes
-  int64 sequence_id = 2;          // Matches the request's sequence_id
-  int64 generation_timestamp_ns = 3; // When physical entropy was generated
-  string device_id = 4;           // QRNG hardware identifier
+  bytes  data                    = 1;   // Random bytes
+  int64  sequence_id             = 2;   // Matches the request's sequence_id
+  int64  generation_timestamp_ns = 3;   // When physical entropy was generated
+  string device_id               = 4;   // the source that served: card or control
+  uint32 api_level               = 5;   // 2 for this contract; 0 from an older server
+  string keying                  = 6;   // controls: "seed" | "reply" | "nonce"
+  string ref_applied             = 7;   // "frozen" | "sliding"; "" when none was asked
+  double ref_stat                = 8;   // byte mean of the raw draw
+  double ref_mean                = 9;   // reference mean that was applied
+  double ref_se                  = 10;  // standard error that was applied
+  double z_frozen                = 11;
+  double z_sliding               = 12;
+  bool   has_sliding             = 13;  // false while the window is empty
+  string ref_fingerprint_sha256  = 14;
+  uint32 ref_window_draws        = 15;  // the configured W
+  uint32 ref_window_fill         = 16;  // draws in the window for this draw
+  uint64 ref_window_bytes        = 17;
 }

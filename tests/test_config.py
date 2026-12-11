@@ -230,6 +230,10 @@ class TestResolveConfig:
                 # Validated choices; a non-default mode needs a gRPC source:
                 # covered by tests/test_conditioning.py instead.
                 continue
+            if field_name == "entropy_card":
+                # A card pin needs a gRPC-backed source: covered by
+                # tests/test_draw_context.py instead.
+                continue
             key = f"qr_{field_name}"
             # Use a value that's different from default
             field_info = QRSamplerConfig.model_fields[field_name]
@@ -444,6 +448,7 @@ class TestFieldSets:
                 "conditioning_mode",
                 "conditioning_key",
                 "conditioning_discard_bits",
+                "entropy_card",
                 "temperature_strategy",
                 "fixed_temperature",
                 "edt_base_temp",
@@ -764,7 +769,7 @@ class TestDeterministicLaneValidation:
         "override",
         [
             {"entropy_source_type": "system"},  # seed without the keyed source
-            {"entropy_source_type": "quantum_grpc"},
+            {"entropy_source_type": "mock_uniform"},  # no server control to key
             {"seed": None},  # keyed source without a seed
             {"signal_amplifier_type": "ecdf"},  # live-calibrated u
             {"signal_amplifier_type": "server"},  # server-integrated u

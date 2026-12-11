@@ -34,6 +34,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from qr_sampler.amplification.registry import AmplifierRegistry
 from qr_sampler.config import QRSamplerConfig, resolve_config, validate_extra_args
+from qr_sampler.config.conditioning import conditioning_of
 from qr_sampler.config.log_args import TokenLogArgError, parse_log_args
 from qr_sampler.core.pipeline import (
     SamplingPipeline,
@@ -45,6 +46,7 @@ from qr_sampler.core.pipeline import (
 from qr_sampler.core.types import PrefetchContext
 from qr_sampler.engines.base import EngineAdapter
 from qr_sampler.engines.vllm.telemetry import _PerfAggregator
+from qr_sampler.entropy.base import DrawContext
 from qr_sampler.entropy.seeded import SeededPrngSource
 from qr_sampler.exceptions import (
     ConfigValidationError,
@@ -200,6 +202,12 @@ class _RequestState:
             before every draw — vLLM samples-then-discards
             partial-prefill rows, so a consumed-order counter would
             drift under load (see ``SeededPrngSource.set_step``).
+        reply_ctx: The reply's draw context at token 0: its identity
+            (``qr_request_id``, or a random id made when the request was
+            added), the control seed of a seeded request on a gRPC-backed
+            source, the card pin and the conditioning. Every fetch carries
+            it, at the token's position (:meth:`DrawContext.at`).
+        released: Whether the reply's ``end_of_reply`` was already sent.
     """
 
     __slots__ = (
@@ -212,6 +220,8 @@ class _RequestState:
         "output_tok_ids",
         "pipeline",
         "prefetch_salt",
+        "released",
+        "reply_ctx",
         "source",
         "strategy",
         "token_log",
@@ -227,6 +237,7 @@ class _RequestState:
         config_hash_str: str,
         entropy_override: SeededPrngSource | None = None,
         output_tok_ids: list[int] | None = None,
+        reply_ctx: DrawContext | None = None,
     ) -> None:
         self.pipeline = pipeline
         self.config = config
@@ -242,6 +253,8 @@ class _RequestState:
         self.entropy_ticket: Any | None = None
         #: Per-request token log writer, or ``None`` (the usual case).
         self.token_log: TokenLogWriter | None = None
+        self.reply_ctx = reply_ctx if reply_ctx is not None else DrawContext()
+        self.released = False
 
 
 class _BypassState:
@@ -699,6 +712,24 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
         if token_log is not None:
             token_log.close()
             state.token_log = None
+        self._release_reply(state)
+
+    @staticmethod
+    def _release_reply(state: Any) -> None:
+        """Send the reply's one ``end_of_reply`` to its entropy server, best effort.
+
+        Only for a request whose fetches went to its pipeline's source (a
+        seeded ``seeded_prng`` request never touched a server), only once,
+        and only when the source reports a server at ``api_level >= 2``
+        (the source checks that). Never raises.
+        """
+        if not isinstance(state, _RequestState) or state.released:
+            return
+        state.released = True
+        if state.entropy_override is not None:
+            return
+        with contextlib.suppress(Exception):
+            state.pipeline.entropy_source.release_reply(state.reply_ctx)
 
     def _open_token_log(self, req_idx: int, extra_args: dict[str, Any]) -> TokenLogWriter | None:
         """The request's token log writer, or ``None`` when it asked for none.
@@ -727,6 +758,38 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
             )
             return None
         return TokenLogWriter(log_path(directory, request_id))
+
+    @staticmethod
+    def _reply_context(
+        config: QRSamplerConfig,
+        extra_args: dict[str, Any],
+        entropy_override: SeededPrngSource | None,
+    ) -> DrawContext:
+        """The draw context of a reply being added, at token 0.
+
+        The reply's identity is ``qr_request_id`` when the request carries a
+        valid one, else a random id made here. A random id does not survive
+        an engine preemption (the re-add makes a new one), so such a reply
+        may change card after one; clients that care send an id. The seed
+        goes in the context only when a gRPC-backed source carries it (the
+        in-engine seeded source consumes its own).
+        """
+        try:
+            _, request_id = parse_log_args(extra_args)
+        except TokenLogArgError:
+            request_id = None
+        reply_id = request_id if request_id is not None else f"qrs-{os.urandom(12).hex()}"
+        seed = config.seed if entropy_override is None and config.is_grpc_backed else None
+        return DrawContext(
+            conditioning=conditioning_of(
+                config.conditioning_mode,
+                config.conditioning_key,
+                config.conditioning_discard_bits,
+            ),
+            device=config.entropy_card,
+            seed=seed,
+            reply_id=reply_id,
+        )
 
     def _update_state_impl(self, batch_update: Any | None) -> None:
         # Operation order follows the vLLM V1 LogitsProcessor contract
@@ -834,9 +897,11 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
             # this state — without the resume, replays diverge only under
             # memory pressure (docs/determinism.md §6 footgun #2).
             entropy_override: SeededPrngSource | None = None
-            if req_config.seed is not None:
-                # The model validator pinned entropy_source_type to
-                # "seeded_prng" whenever seed is set. initial_step covers
+            if req_config.seed is not None and req_config.entropy_source_type == "seeded_prng":
+                # A seed on any other source is a gRPC-backed source's
+                # control seed (validated): that request rides its source's
+                # pipeline below and the seed travels in the draw context.
+                # initial_step covers
                 # shapes with no live token list; when the list IS live
                 # (production tuple ABI), _sample_row re-syncs the step to
                 # len(output_tok_ids) before every draw, which also makes
@@ -894,6 +959,7 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
                 # Keep the LIVE list reference (BatchUpdate contract), not a
                 # copy — _sample_row reads its current length per draw.
                 output_tok_ids=output_tok_ids if isinstance(output_tok_ids, list) else None,
+                reply_ctx=self._reply_context(req_config, extra_args, entropy_override),
             )
             state.token_log = self._open_token_log(req_idx, extra_args)
             self._request_states[req_idx] = state
@@ -925,8 +991,10 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
                     # sampling step reports it through the normal fetch path.
                     first_kwargs = None
                 if first_kwargs is not None:
-                    state.entropy_ticket = target_pipeline.entropy_source.prefetch(
-                        req_config.sample_count, first_nonce, **first_kwargs
+                    state.entropy_ticket = target_pipeline.entropy_source.prefetch_bytes(
+                        req_config.sample_count,
+                        first_nonce,
+                        state.reply_ctx.at(len(output_tok_ids or [])),
                     )
 
             # Emit a single per-request routing event so an operator can
@@ -1140,6 +1208,7 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
             )
         prefetch_ctx: PrefetchContext | None = None
         token_log: TokenLogWriter | None = None
+        draw_ctx: DrawContext | None = None
         token_index = 0
         if state is not None:
             token_log = state.token_log
@@ -1160,6 +1229,10 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
                 # the real next token — a pure function of position can
                 # safely be evaluated twice.
                 state.entropy_override.set_step(len(state.output_tok_ids))
+            # Every fetch carries the reply's context at this position —
+            # the same number set_step uses, so a server control keys the
+            # block exactly as the in-engine seeded source does.
+            draw_ctx = state.reply_ctx.at(token_index)
             pipeline = state.pipeline
             req_config: QRSamplerConfig | None = state.config
             amplifier: SignalAmplifier | None = state.amplifier
@@ -1196,6 +1269,7 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
             entropy_source=state.entropy_override if state is not None else None,
             # Only the first token's candidates are logged.
             want_candidates=token_log is not None and token_index == 0,
+            draw_ctx=draw_ctx,
         )
         if token_log is not None:
             token_log.write(token_index, result.record)

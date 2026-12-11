@@ -20,6 +20,7 @@ import logging
 import math
 import threading
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -28,6 +29,7 @@ from qr_sampler.amplification.registry import AmplifierRegistry
 from qr_sampler.config import QRSamplerConfig
 from qr_sampler.config.conditioning import conditioning_of
 from qr_sampler.core.types import PrefetchContext, SamplingResult
+from qr_sampler.entropy.base import EMPTY_BYTE_META, PLAIN_CONTEXT, ByteMeta, DrawContext
 from qr_sampler.entropy.fallback import FallbackEntropySource
 from qr_sampler.entropy.named import InstanceNamedSource
 from qr_sampler.entropy.registry import EntropySourceRegistry
@@ -342,6 +344,7 @@ class SamplingPipeline:
         build_onehot: bool = True,
         entropy_source: EntropySource | None = None,
         want_candidates: bool = False,
+        draw_ctx: DrawContext | None = None,
     ) -> SamplingResult:
         """Sample a single token from a 1-D logit array.
 
@@ -374,6 +377,10 @@ class SamplingPipeline:
                 never the pipeline's ``FallbackEntropySource``, so the
                 fallback-detection bookkeeping below is naturally inert
                 for it.
+            draw_ctx: The per-token draw context (reply id, token index,
+                seed, card pin, reference, class) the engine adapter built for
+                this fetch. Its conditioning is ignored: the pipeline sets
+                it from the active config. ``None`` = a plain context.
 
         Returns:
             SamplingResult with ``token_id``, optional ``one_hot`` numpy
@@ -412,7 +419,13 @@ class SamplingPipeline:
         cond_kwargs = {} if draw_mode else conditioning_kwargs(active_config, active_source)
         draw_meta: DrawMeta | None = None
         raw_bytes: bytes | None = None
+        byte_meta: ByteMeta = EMPTY_BYTE_META
         u_value: float = 0.0  # always overwritten below
+        # The draw context of this fetch, with the config's conditioning.
+        byte_ctx = replace(
+            draw_ctx if draw_ctx is not None else PLAIN_CONTEXT,
+            conditioning=cond_kwargs["conditioning"] if cond_kwargs else PLAIN_CONTEXT.conditioning,
+        )
 
         if draw_mode:
             try:
@@ -431,12 +444,13 @@ class SamplingPipeline:
                 # holds exactly T_base — a dead PurityService yields a
                 # boring base-temperature model, never a fabricated signal.
                 raw_bytes = active_source.get_random_bytes(active_config.sample_count)
-        elif ticket is not None:
-            raw_bytes = active_source.get_random_bytes_with_ticket(
-                active_config.sample_count, ticket, **cond_kwargs
-            )
         else:
-            raw_bytes = active_source.get_random_bytes(active_config.sample_count, **cond_kwargs)
+            # The draw context rides every byte fetch (redeeming a prefetch
+            # ticket or serial). A source that knows nothing of it serves a
+            # plain context through the base class default.
+            raw_bytes, byte_meta = active_source.get_bytes(
+                active_config.sample_count, byte_ctx, ticket
+            )
 
         # Detect if fallback was used (byte fetches only — the wrapper's
         # bookkeeping means "who provided BYTES"; draws are primary-only).
@@ -531,8 +545,10 @@ class SamplingPipeline:
                     next_nonce,
                 )
             else:
-                next_ticket = active_source.prefetch(
-                    active_config.sample_count, next_nonce, **cond_kwargs
+                next_ticket = active_source.prefetch_bytes(
+                    active_config.sample_count,
+                    next_nonce,
+                    byte_ctx.at(byte_ctx.token_index + 1),
                 )
 
         # --- 6. Build one-hot numpy array (optional) ---
@@ -560,10 +576,12 @@ class SamplingPipeline:
         if amp_result is not None:
             sample_mean = float(amp_result.diagnostics.get("sample_mean", 0.0))
             z_score = float(amp_result.diagnostics.get("z_score", 0.0))
+            sample_count: int | None = len(raw_bytes) if raw_bytes is not None else None
         else:
             assert draw_meta is not None  # draw succeeded: u_value + meta set
             sample_mean = math.nan
             z_score = draw_meta.z
+            sample_count = None
 
         # The selected token's cumulative bracket and, when asked for, the
         # candidate list. A greedy selection (temperature <= 0) has one
@@ -631,6 +649,11 @@ class SamplingPipeline:
                 if cond_kwargs and not entropy_is_fallback
                 else None
             ),
+            sample_count=sample_count,
+            # Who served this token's bytes, as the server reported it.
+            # A fallback token has an empty ByteMeta, hence None.
+            entropy_device=byte_meta.device_id or None,
+            keying=byte_meta.keying or None,
         )
 
         # --- 8. Log ---

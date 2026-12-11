@@ -206,8 +206,32 @@ class TestRows:
             "min_p_used": 0.1,
             "num_candidates": 3,
             "entropy_is_fallback": False,
+            "sample_mean": 127.5,
+            "sample_count": None,
+            "entropy_device": None,
+            "keying": None,
         }
-        assert len(json.dumps(row, separators=(",", ":"))) < 260
+        assert len(json.dumps(row, separators=(",", ":"))) < 340
+
+    def test_a_row_says_what_the_draw_was_made_of(self) -> None:
+        row = sober_row(
+            2,
+            _record(
+                sample_mean=127.61041666666667,
+                sample_count=4800,
+                entropy_device="prng_uniform",
+                keying="seed",
+            ),
+        )
+        assert row["sample_mean"] == 127.61041666666667  # exact, not rounded
+        assert row["sample_count"] == 4800
+        assert row["entropy_device"] == "prng_uniform"
+        assert row["keying"] == "seed"
+
+    def test_a_server_draw_row_has_no_byte_mean(self) -> None:
+        row = sober_row(1, _record(sample_mean=float("nan")))
+        assert row["sample_mean"] is None
+        json.loads(json.dumps(row, allow_nan=False))
 
     def test_a_draw_next_to_a_bracket_edge_stays_inside_it(self) -> None:
         lo = 0.30000000000000004

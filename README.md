@@ -619,12 +619,15 @@ line, one line per token:
 | `cdf_lo`, `cdf_hi` | The token's bracket: candidates are laid end to end in descending probability, and the token is the one whose bracket holds `u_value` |
 | `temperature_used`, `min_p_used`, `num_candidates` | The sampling settings in force for this token |
 | `entropy_is_fallback` | Whether this draw came from the fallback source |
+| `sample_mean`, `sample_count` | The mean of the bytes the draw was made of, and how many there were (`null` on the server-draw path) |
+| `entropy_device` | The card or control that served the bytes, as the entropy server reported it (`null` when it reported none, and on a fallback token) |
+| `keying` | How a server control keyed the block: `seed`, `reply` or `nonce` (`null` for a card and on a fallback token) |
 | `timestamp_ns` | When sampling of the token began |
 
 The first line also has `entropy_source_used` and `top_entries`: the candidates
 after temperature and truncation as `[token_id, probability]` pairs, most
 probable first, cut at the smallest set holding 0.9995 of the probability. Later
-lines leave the candidate list out, which keeps a line under about 250 bytes.
+lines leave the candidate list out, which keeps a line under about 350 bytes.
 
 The log never changes sampling. The two keys are not part of the configuration,
 so a logged request has the same config hash and draws the same tokens as the
@@ -672,10 +675,12 @@ Environment-only settings (read outside the config model):
 | `QR_TOP_P` | `qr_top_p` | `1.0` | Nucleus sampling threshold (`1.0` disables) |
 | `QR_MIN_P_BASE` | `qr_min_p_base` | `0.0` | Static min-p floor (`0.0` = strict no-op; strategy-emitted per-token min-p always wins) |
 | `QR_TRUNCATE_FIRST` | `qr_truncate_first` | `false` | Min-p on the raw distribution before temperature (truncate-first families) |
+| `QR_ENTROPY_CARD` | `qr_entropy_card` | *(empty)* | Card pin: the device id that must serve every draw of the request (gRPC sources only). The bytes are used only when the server reports that card; otherwise the token is a labelled fallback |
+| — | `qr_seed` | none | Deterministic-lane seed. On `seeded_prng` it keys the in-engine source; on a gRPC source (`quantum_grpc` or a named instance) it is sent to the server as a control seed and the bytes are used only when the server reports `keying: seed` (see `docs/determinism.md` §5.3.1) |
 | `QR_BYPASS` | `qr_bypass` | `false` | Skip the qr pipeline; engine-native sampling for this request |
 | `QR_LOG_LEVEL` | `qr_log_level` | `summary` | Logging: `none`, `summary`, `full` |
 | `QR_DIAGNOSTIC_MODE` | `qr_diagnostic_mode` | `false` | Store all token records in memory |
-| — | `qr_token_log`, `qr_request_id` | off | Write this request's per-token log to `<QR_TOKEN_LOG_DIR>/<request id>.jsonl` (see [Per-request token log](#per-request-token-log)). Log controls only: they are not configuration and do not change the config hash or what is sampled. |
+| — | `qr_token_log`, `qr_request_id` | off | Write this request's per-token log to `<QR_TOKEN_LOG_DIR>/<request id>.jsonl` (see [Per-request token log](#per-request-token-log)). Log controls only: they are not configuration and do not change the config hash or what is sampled. `qr_request_id` is also the reply's identity: every draw sends it to the entropy server (which keeps one card per reply), and the end of the request releases it. A request without one gets a random id when it is added. |
 
 ---
 

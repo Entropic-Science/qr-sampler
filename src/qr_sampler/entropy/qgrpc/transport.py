@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import secrets
 import time
 from typing import TYPE_CHECKING, Any
 
-from qr_sampler.config.conditioning import APPLIED_HEADER, RAW, Conditioning
+from qr_sampler.config.conditioning import APPLIED_HEADER, Conditioning
+from qr_sampler.entropy.base import PLAIN_CONTEXT, ByteMeta, DrawContext
 from qr_sampler.exceptions import EntropyUnavailableError
 from qr_sampler.proto.entropy_service_pb2 import EntropyRequest, EntropyResponse
 from qr_sampler.proto.purity_service_pb2 import DrawRequest, DrawResponse
@@ -31,8 +33,9 @@ if TYPE_CHECKING:
     from qr_sampler.entropy.qgrpc.channel import GrpcChannel
 
 
-def encode_request(n: int, nonce: int = 0) -> bytes:
-    """Encode one entropy request: field 1 = byte count, field 2 = nonce.
+def encode_request(n: int, nonce: int = 0, ctx: DrawContext = PLAIN_CONTEXT) -> bytes:
+    """Encode one entropy request: field 1 = byte count, field 2 = nonce,
+    fields 3-9 = the draw context.
 
     Produces standard protobuf wire bytes via
     :class:`~qr_sampler.proto.entropy_service_pb2.EntropyRequest` — valid
@@ -43,8 +46,59 @@ def encode_request(n: int, nonce: int = 0) -> bytes:
     selected token; per proto3 semantics a zero value is omitted from the
     wire, so serial fetches produce byte-identical requests to a
     nonce-less encoder.
+
+    The draw context (*ctx*) fills fields 3-9 (reply id, token index, seed,
+    class, reference, card pin). A plain context adds nothing, so a request
+    without one stays byte-identical to the two-field encoding. The
+    conditioning of *ctx* is not in the message: it rides the call
+    metadata.
     """
-    return EntropyRequest(bytes_needed=n, sequence_id=nonce).SerializeToString()
+    return EntropyRequest(
+        bytes_needed=n,
+        sequence_id=nonce,
+        reply_id=ctx.reply_id,
+        token_index=ctx.token_index,
+        seed=ctx.seed or 0,
+        has_seed=ctx.seed is not None,
+        request_class=ctx.request_class,
+        reference=ctx.reference,
+        device=ctx.device,
+    ).SerializeToString()
+
+
+def encode_end_of_reply(ctx: DrawContext, nonce: int) -> bytes:
+    """Encode the one ``end_of_reply`` request that releases *ctx*'s reply.
+
+    ``bytes_needed`` is 0. The *nonce* (non-zero) correlates the empty
+    answer on a shared bidi stream.
+    """
+    return EntropyRequest(
+        sequence_id=nonce,
+        reply_id=ctx.reply_id,
+        request_class=ctx.request_class,
+        end_of_reply=True,
+    ).SerializeToString()
+
+
+def byte_meta_of(msg: EntropyResponse) -> ByteMeta:
+    """The source-level :class:`ByteMeta` of one decoded response."""
+    return ByteMeta(
+        device_id=msg.device_id,
+        keying=msg.keying,
+        api_level=msg.api_level,
+        generation_timestamp_ns=msg.generation_timestamp_ns or None,
+        ref_applied=msg.ref_applied,
+        ref_stat=msg.ref_stat,
+        ref_mean=msg.ref_mean,
+        ref_se=msg.ref_se,
+        z_frozen=msg.z_frozen,
+        z_sliding=msg.z_sliding,
+        has_sliding=msg.has_sliding,
+        ref_fingerprint_sha256=msg.ref_fingerprint_sha256,
+        ref_window_draws=msg.ref_window_draws,
+        ref_window_fill=msg.ref_window_fill,
+        ref_window_bytes=msg.ref_window_bytes,
+    )
 
 
 def decode_reply(raw: bytes) -> tuple[bytes, int, int]:
@@ -83,10 +137,20 @@ def decode_reply(raw: bytes) -> tuple[bytes, int, int]:
         EntropyUnavailableError: If the payload (field 1) is missing or
             empty.
     """
+    msg = decode_response(raw)
+    return msg.data, msg.sequence_id, msg.generation_timestamp_ns
+
+
+def decode_response(raw: bytes) -> EntropyResponse:
+    """Decode one entropy response that must carry a payload.
+
+    Raises:
+        EntropyUnavailableError: If the payload (field 1) is missing or empty.
+    """
     msg = EntropyResponse.FromString(raw)
     if not msg.data:
         raise EntropyUnavailableError("Failed to decode gRPC response: field 1 (bytes) not found")
-    return msg.data, msg.sequence_id, msg.generation_timestamp_ns
+    return msg
 
 
 def encode_draw_request(source_id: str, block_bytes: int, nonce: int = 0) -> bytes:
@@ -158,7 +222,7 @@ class _FetchReply:
     for it (which, on the pipelined path, is ideally ~0).
     """
 
-    __slots__ = ("elapsed_ms", "generation_timestamp_ns", "payload", "sequence_id")
+    __slots__ = ("elapsed_ms", "generation_timestamp_ns", "meta", "payload", "sequence_id")
 
     def __init__(
         self,
@@ -166,11 +230,15 @@ class _FetchReply:
         sequence_id: int,
         generation_timestamp_ns: int,
         elapsed_ms: float,
+        meta: ByteMeta | None = None,
     ) -> None:
         self.payload = payload
         self.sequence_id = sequence_id
         self.generation_timestamp_ns = generation_timestamp_ns
         self.elapsed_ms = elapsed_ms
+        #: What the server reported with the bytes (device, keying,
+        #: reference fields). Empty when built without one.
+        self.meta = meta if meta is not None else ByteMeta()
 
 
 class _DrawFetchReply:
@@ -188,10 +256,15 @@ class _DrawFetchReply:
         self.elapsed_ms = elapsed_ms
 
 
-def _decode_entropy_frame(raw: bytes) -> tuple[tuple[bytes, int, int], int]:
-    """Bidi frame decoder for the byte path: (result, correlation seq)."""
-    payload, seq, gen_ts = decode_reply(raw)
-    return (payload, seq, gen_ts), seq
+def _decode_entropy_frame(raw: bytes) -> tuple[EntropyResponse, int]:
+    """Bidi frame decoder for the byte path: (message, correlation seq).
+
+    The payload is not required here: the answer to an ``end_of_reply``
+    carries none. A byte fetch checks its own payload
+    (:meth:`GrpcTransport._checked`).
+    """
+    msg = EntropyResponse.FromString(raw)
+    return msg, msg.sequence_id
 
 
 def _decode_draw_frame(raw: bytes) -> tuple[DrawResponse, int]:
@@ -321,35 +394,54 @@ class GrpcTransport:
         # non-raw selection gets its own persistent byte stream (keyed by
         # the canonical string; a deployment uses a handful at most).
         self._conditioned_bidi: dict[str, _BidiSession] = {}
+        #: The ``api_level`` of the server's latest answer (0 until one
+        #: arrives, and from a server older than the draw context).
+        self.api_level = 0
 
     def _metadata_for(self, conditioning: Conditioning) -> tuple[tuple[str, str], ...] | None:
         """Call metadata: API key plus the conditioning selection."""
         return (self._metadata + conditioning.metadata()) or None
 
-    async def fetch(self, n: int, nonce: int = 0, conditioning: Conditioning = RAW) -> _FetchReply:
+    def _checked(self, msg: EntropyResponse) -> EntropyResponse:
+        """Note the server's ``api_level``; fail a byte answer without payload."""
+        self.api_level = msg.api_level
+        if not msg.data:
+            raise EntropyUnavailableError(
+                "Failed to decode gRPC response: field 1 (bytes) not found"
+            )
+        return msg
+
+    async def fetch(self, n: int, nonce: int = 0, ctx: DrawContext = PLAIN_CONTEXT) -> _FetchReply:
         """Route to the appropriate transport mode; measure true call time.
 
         Elapsed time is captured here, on the background loop, so it
         reflects network + server latency for the call itself — not how
         long a (possibly much later) redeemer blocked waiting for it.
+
+        *ctx* carries the conditioning (call metadata) and the draw
+        context (request fields 3-9).
         """
         t0 = time.perf_counter()
+        request_bytes = encode_request(n, nonce, ctx)
+        conditioning = ctx.conditioning
         if self._mode == "unary":
-            payload, seq, gen_ts = await self._fetch_unary(n, nonce, conditioning)
+            msg = await self._fetch_unary(request_bytes, conditioning)
         elif self._mode == "server_streaming":
-            payload, seq, gen_ts = await self._fetch_server_streaming(n, nonce, conditioning)
+            msg = await self._fetch_server_streaming(request_bytes, conditioning)
         elif self._mode == "bidi_streaming":
-            payload, seq, gen_ts = await self._fetch_bidi_streaming(n, nonce, conditioning)
+            msg = await self._fetch_bidi_streaming(request_bytes, nonce, conditioning)
         else:
             raise EntropyUnavailableError(f"Unknown gRPC mode: {self._mode!r}")
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return _FetchReply(payload, seq, gen_ts, elapsed_ms)
+        msg = self._checked(msg)
+        return _FetchReply(
+            msg.data, msg.sequence_id, msg.generation_timestamp_ns, elapsed_ms, byte_meta_of(msg)
+        )
 
     async def _fetch_unary(
-        self, n: int, nonce: int = 0, conditioning: Conditioning = RAW
-    ) -> tuple[bytes, int, int]:
+        self, request_bytes: bytes, conditioning: Conditioning
+    ) -> EntropyResponse:
         """Single request-response per call. Simplest. Higher overhead."""
-        request_bytes = encode_request(n, nonce)
         timeout_s = self._timeout_ms() / 1000.0
         call = self._channel.unary_method(
             request_bytes,
@@ -359,17 +451,16 @@ class GrpcTransport:
         raw_response: bytes = await call
         if not conditioning.is_raw:
             await _require_applied(call, conditioning)
-        return decode_reply(raw_response)
+        return EntropyResponse.FromString(raw_response)
 
     async def _fetch_server_streaming(
-        self, n: int, nonce: int = 0, conditioning: Conditioning = RAW
-    ) -> tuple[bytes, int, int]:
+        self, request_bytes: bytes, conditioning: Conditioning
+    ) -> EntropyResponse:
         """Use the streaming RPC in a request/response style.
 
         Sends one request and reads one response from the stream.
         The stream is re-established on each call for server-streaming semantics.
         """
-        request_bytes = encode_request(n, nonce)
 
         async def request_iterator() -> Any:
             yield request_bytes
@@ -386,11 +477,19 @@ class GrpcTransport:
                 await _require_applied(call, conditioning)
         finally:
             call.cancel()
-        return decode_reply(raw_response)
+        return EntropyResponse.FromString(raw_response)
+
+    def _live_session(self, conditioning: Conditioning) -> _BidiSession | None:
+        """The open byte stream for *conditioning*, or ``None``."""
+        if conditioning.is_raw:
+            session = self._bidi_session
+        else:
+            session = self._conditioned_bidi.get(conditioning.canonical())
+        return None if session is None or session.dead else session
 
     async def _fetch_bidi_streaming(
-        self, n: int, nonce: int = 0, conditioning: Conditioning = RAW
-    ) -> tuple[bytes, int, int]:
+        self, request_bytes: bytes, nonce: int, conditioning: Conditioning
+    ) -> EntropyResponse:
         """Fetch over one persistent, correlation-safe bidirectional stream.
 
         The ``_BidiSession`` is lazily created on first call and reused;
@@ -402,13 +501,15 @@ class GrpcTransport:
 
         A non-raw *conditioning* rides its own stream (the selection is
         part of the stream's invocation metadata). The server's echo is
-        checked once per stream, on its first reply.
+        checked once per stream, on its first reply. Every reply id rides
+        the one stream of its conditioning: the draw context is in the
+        request message.
         """
         key = conditioning.canonical()
         try:
-            session = self._bidi_session if conditioning.is_raw else self._conditioned_bidi.get(key)
-            fresh = session is None or session.dead
-            if session is None or session.dead:
+            session = self._live_session(conditioning)
+            fresh = session is None
+            if session is None:
                 stream_method = self._channel.stream_method
                 if stream_method is None:  # pragma: no cover — validated at source init
                     raise EntropyUnavailableError("Stream method not initialized")
@@ -420,7 +521,7 @@ class GrpcTransport:
                     self._bidi_session = session
                 else:
                     self._conditioned_bidi[key] = session
-            result: tuple[bytes, int, int] = await session.request(encode_request(n, nonce), nonce)
+            result: EntropyResponse = await session.request(request_bytes, nonce)
             if fresh and not conditioning.is_raw:
                 await _require_applied(session.call, conditioning)
             return result
@@ -433,6 +534,27 @@ class GrpcTransport:
                 if dropped is not None:
                     dropped.close()
             raise
+
+    async def release(self, ctx: DrawContext) -> None:
+        """Send one ``end_of_reply`` for *ctx*'s reply; await the empty answer.
+
+        Rides the open byte stream of the reply's conditioning when there is
+        one (bidi mode), so no stream is opened for it, and a unary call
+        otherwise. The answer carries no bytes and no conditioning echo, so
+        neither is checked. The caller treats any failure as best effort.
+        """
+        nonce = secrets.randbits(63) or 1
+        request_bytes = encode_end_of_reply(ctx, nonce)
+        session = self._live_session(ctx.conditioning) if self._mode == "bidi_streaming" else None
+        if session is not None:
+            msg: EntropyResponse = await session.request(request_bytes, nonce)
+        else:
+            timeout_s = self._timeout_ms() / 1000.0
+            raw_response: bytes = await self._channel.unary_method(
+                request_bytes, timeout=timeout_s, metadata=self._metadata or None
+            )
+            msg = EntropyResponse.FromString(raw_response)
+        self.api_level = msg.api_level
 
     # --- Server-integrated draws (PurityService) ---
 

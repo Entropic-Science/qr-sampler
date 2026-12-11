@@ -69,6 +69,11 @@ class TokenSamplingRecord:
             temperature boost this token (coherence_gate strategy only).
         gate_boost: The EMA-smoothed temperature boost applied pre-inner
             strategy (coherence_gate strategy only).
+        sample_count: Bytes the amplifier read for this token.
+        entropy_device: The card or control that served the bytes, as the
+            entropy server reported it.
+        keying: How a server control keyed the block (``seed``, ``reply``,
+            ``nonce``).
     """
 
     # Timing
@@ -154,3 +159,14 @@ class TokenSamplingRecord:
     # for raw bytes, for the server-draw path, and for a token the local
     # fallback source served.
     conditioning: str | None = field(default=None)
+
+    # Bytes the amplifier read for this token (the draw size). ``None`` on
+    # the server-draw path, where no bytes reach the engine.
+    sample_count: int | None = field(default=None)
+    # What the entropy server reported with the bytes (spec 6.3, 8.4):
+    # ``entropy_device`` is the card or control that served (its
+    # ``device_id``), ``keying`` how a control keyed the block (``seed``,
+    # ``reply`` or ``nonce``). ``None`` when the server reported none, and
+    # always for a token the local fallback source served.
+    entropy_device: str | None = field(default=None)
+    keying: str | None = field(default=None)

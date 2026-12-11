@@ -152,3 +152,80 @@ class TestSeededPrngFactoryRejection:
                 entropy_source_type="prng_lane",
                 entropy_source_instances={"prng_lane": {"type": "seeded_prng"}},
             )
+
+
+# ---------------------------------------------------------------------------
+# The keyed generator of spec 2.6, pinned (contract-vectors.json)
+# ---------------------------------------------------------------------------
+
+#: ``(seed, position, n, first 8 bytes, sha256)`` of
+#: ``Generator(Philox(key=seed, counter=[0, 0, 0, position])).bytes(n)``,
+#: computed once (numpy 2.4.3) and pinned in Qbert0G's ``controls.py`` tests
+#: too: a server control and this source must give the same bytes for the
+#: same seed and position (R58). numpy promises stream stability for the bit
+#: generator, not for ``Generator.bytes``, so a numpy upgrade that moved
+#: these would show here first.
+KEYED_GENERATOR_VECTORS: tuple[tuple[int, int, int, str, str], ...] = (
+    (
+        0,
+        0,
+        4800,
+        "9bd8e40864baf402",
+        "4668e799a82f19262948c1aab3574822094cdeb56ab394eec6535af94254fc3e",
+    ),
+    (
+        1,
+        0,
+        4800,
+        "df8262757ba2b64d",
+        "880d6adb0fcd3b0125b5ad25e48a54427242dca8308638a178c9ebb539b91261",
+    ),
+    (
+        1,
+        1,
+        4800,
+        "bb6118551fa11845",
+        "d69c5e6551153ddb4b0cd594f1354c27b38e8dea46baa14bca8200e830510391",
+    ),
+    (
+        1234567890123,
+        17,
+        12800,
+        "ebd31222ccf3df15",
+        "95784840252f9cca40c7082dcacafea69b1930a83e29a0ccff610b56255fb434",
+    ),
+    (
+        42,
+        255,
+        16,
+        "5aa1482d777bc948",
+        "c25b4584effba32074d7aa201c570f67b21c2a1134ad5d627aab98911dec0104",
+    ),
+    (
+        7,
+        4096,
+        10000,
+        "86305c209521508a",
+        "5ff0e8ec03394cb215e5c88645a27a32a0af6ad9dbcceb4939917ce59d10c7c0",
+    ),
+    (
+        9223372036854775807,
+        3,
+        4800,
+        "9f3ea25f1d9f5b1d",
+        "3bfe8702ec60e57e0fe6fb147f13452c70cd0f3c9ec5dd42209e736dcc52cc4f",
+    ),
+)
+
+
+class TestKeyedGeneratorVectors:
+    @pytest.mark.parametrize(("seed", "position", "n", "first8", "digest"), KEYED_GENERATOR_VECTORS)
+    def test_seeded_source_matches_the_contract_vector(
+        self, seed: int, position: int, n: int, first8: str, digest: str
+    ) -> None:
+        import hashlib
+
+        source = SeededPrngSource(seed=seed, initial_step=position)
+        block = source.get_random_bytes(n)
+        assert block[:8].hex() == first8
+        assert hashlib.sha256(block).hexdigest() == digest

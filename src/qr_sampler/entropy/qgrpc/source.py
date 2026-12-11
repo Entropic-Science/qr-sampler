@@ -35,7 +35,14 @@ import time
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 from qr_sampler.config.conditioning import RAW, Conditioning
-from qr_sampler.entropy.base import DrawMeta, EntropySource
+from qr_sampler.entropy.base import (
+    PLAIN_CONTEXT,
+    ByteMeta,
+    DrawContext,
+    DrawMeta,
+    EntropySource,
+    require_confirmations,
+)
 from qr_sampler.entropy.qgrpc.breaker import AdaptiveCircuitBreaker
 from qr_sampler.entropy.qgrpc.channel import GrpcChannel
 from qr_sampler.entropy.qgrpc.preprobe import TcpPreprobe
@@ -137,6 +144,7 @@ class PrefetchTicket:
     """
 
     __slots__ = (
+        "ctx",
         "echo_verified",
         "future",
         "hit",
@@ -147,10 +155,12 @@ class PrefetchTicket:
         "wait_ms",
     )
 
-    def __init__(self, future: Any, nonce: int, n: int) -> None:
+    def __init__(self, future: Any, nonce: int, n: int, ctx: DrawContext = PLAIN_CONTEXT) -> None:
         self.future = future
         self.nonce = nonce
         self.n = n
+        #: The draw context the fetch was fired with.
+        self.ctx = ctx
         self.t_fire_monotonic = time.monotonic()
         # Populated at redemption time.
         self.hit: bool | None = None
@@ -381,13 +391,76 @@ class QuantumGrpcSource(EntropySource):
             EntropyUnavailableError: If the server is unreachable or the
                 circuit breaker is open.
         """
-        if conditioning.is_raw:
-            reply = self._fetch_with_recovery(lambda: self._fetch_sync(n), what="entropy fetch")
-        else:
-            reply = self._fetch_with_recovery(
-                lambda: self._fetch_sync(n, conditioning), what="entropy fetch"
-            )
-        return reply.payload
+        return self.get_bytes(n, DrawContext(conditioning=conditioning))[0]
+
+    def get_bytes(
+        self, n: int, ctx: DrawContext = PLAIN_CONTEXT, ticket: Any | None = None
+    ) -> tuple[bytes, ByteMeta]:
+        """Fetch *n* bytes for the draw described by *ctx*, with what came back.
+
+        The request message carries the draw context (reply id, token index,
+        seed, class, reference, card pin); the conditioning rides the call
+        metadata. A *ticket* from :meth:`prefetch_bytes` is redeemed first;
+        a failed ticket degrades to the serial fetch.
+
+        Before the bytes are used, the reply must confirm what was asked
+        (spec 2.4): ``keying == "seed"`` for a seed, ``device_id`` equal to
+        a card pin, a non-empty ``ref_applied`` for a frozen or sliding
+        reference. A missing confirmation is an
+        :class:`EntropyUnavailableError` (a labelled fallback upstream); it
+        does not count against the circuit breaker, since the server
+        answered.
+
+        Raises:
+            EntropyUnavailableError: If the server is unreachable, the
+                circuit breaker is open, or a confirmation is missing.
+        """
+        reply: _FetchReply | None = None
+        if ticket is not None:
+            reply = self._redeem_byte_ticket(ticket)
+        if reply is None:
+            if ctx.conditioning.is_raw and ctx.is_plain:
+                reply = self._fetch_with_recovery(lambda: self._fetch_sync(n), what="entropy fetch")
+            else:
+                reply = self._fetch_with_recovery(
+                    lambda: self._fetch_sync(n, ctx), what="entropy fetch"
+                )
+        require_confirmations(ctx, reply.meta, self.name)
+        return reply.payload, reply.meta
+
+    @property
+    def server_api_level(self) -> int:
+        """The ``api_level`` the server reported in its latest answer (0 = none)."""
+        return int(self._transport.api_level)
+
+    def release_reply(self, ctx: DrawContext) -> bool:
+        """Send one ``end_of_reply`` for *ctx*'s reply, best effort.
+
+        Only to a server that has reported ``api_level >= 2``: an older
+        server would abort the stream on a zero-byte request (spec 2.4). The
+        send is fired on the background loop and never awaited; a failure
+        is logged at debug level and otherwise ignored.
+
+        Returns:
+            ``True`` when a release was sent.
+        """
+        if self._closed or not ctx.reply_id or self.server_api_level < 2:
+            return False
+        try:
+            self._channel.ensure()
+            future = self._channel.submit(self._transport.release(ctx))
+        except Exception as exc:
+            logger.debug("end_of_reply dispatch failed: %s", exc)
+            return False
+
+        def _done(fut: Any) -> None:
+            with contextlib.suppress(Exception):
+                exc = fut.exception()
+                if exc is not None:
+                    logger.debug("end_of_reply for %r failed: %s", ctx.reply_id, exc)
+
+        future.add_done_callback(_done)
+        return True
 
     def _fetch_with_recovery(self, fetch_fn: Callable[[], _ReplyT], *, what: str) -> _ReplyT:
         """Shared retry + circuit-breaker orchestration for serial fetches.
@@ -509,19 +582,30 @@ class QuantumGrpcSource(EntropySource):
         fetch per recovery cycle, after which prefetch re-engages on the
         next token.
         """
+        return self.prefetch_bytes(n, nonce, DrawContext(conditioning=conditioning))
+
+    def prefetch_bytes(
+        self, n: int, nonce: int | None = None, ctx: DrawContext = PLAIN_CONTEXT
+    ) -> PrefetchTicket | None:
+        """Fire an asynchronous fetch for the draw *ctx* describes.
+
+        Same guards and never-raise contract as :meth:`prefetch`; the
+        request message carries the draw context. Redeemed by
+        :meth:`get_bytes`.
+        """
         if self._closed or self._breaker.circuit_open:
             return None
         if self._preprobe.backoff_active():
             return None
         try:
             self._channel.ensure()
-            future = self._channel.submit(self._transport.fetch(n, nonce or 0, conditioning))
+            future = self._channel.submit(self._transport.fetch(n, nonce or 0, ctx))
         except Exception as exc:
             logger.debug("prefetch dispatch failed: %s", exc)
             return None
         with self._stats_lock:
             self._prefetch_fired += 1
-        return PrefetchTicket(future=future, nonce=nonce or 0, n=n)
+        return PrefetchTicket(future=future, nonce=nonce or 0, n=n, ctx=ctx)
 
     def get_random_bytes_with_ticket(
         self, n: int, ticket: Any | None, conditioning: Conditioning = RAW
@@ -539,8 +623,14 @@ class QuantumGrpcSource(EntropySource):
         and circuit-breaker machinery — so the pipelined path is never
         less robust than the serial one.
         """
-        if ticket is None:
-            return self.get_random_bytes(n, conditioning)
+        return self.get_bytes(n, DrawContext(conditioning=conditioning), ticket)[0]
+
+    def _redeem_byte_ticket(self, ticket: Any) -> _FetchReply | None:
+        """Redeem a byte ticket; ``None`` means "degrade to the serial fetch".
+
+        Raises:
+            EntropyUnavailableError: If the source is closed.
+        """
         if self._closed:
             ticket.cancel()
             raise EntropyUnavailableError("QuantumGrpcSource is closed")
@@ -556,7 +646,7 @@ class QuantumGrpcSource(EntropySource):
             with self._stats_lock:
                 self._prefetch_misses += 1
             logger.debug("prefetch redeem failed (%s); falling back to serial fetch", exc)
-            return self.get_random_bytes(n, conditioning)
+            return None
 
         # Success bookkeeping mirrors the serial path.
         ticket.hit = True
@@ -567,7 +657,7 @@ class QuantumGrpcSource(EntropySource):
             self._prefetch_hits += 1
         self._breaker.note_success(reply.elapsed_ms)
         self._preprobe.note_fetch_success()
-        return reply.payload
+        return reply
 
     # --- Server-integrated draws (qr_purity.PurityService) ---
 
@@ -680,11 +770,9 @@ class QuantumGrpcSource(EntropySource):
         )
         return response.u, meta
 
-    def _fetch_sync(self, n: int, conditioning: Conditioning = RAW) -> _FetchReply:
+    def _fetch_sync(self, n: int, ctx: DrawContext = PLAIN_CONTEXT) -> _FetchReply:
         """Dispatch an async byte fetch to the background loop and block."""
-        return self._submit_and_wait(
-            self._transport.fetch(n, 0, conditioning), n=n, what="entropy fetch"
-        )
+        return self._submit_and_wait(self._transport.fetch(n, 0, ctx), n=n, what="entropy fetch")
 
     def _draw_fetch_sync(self, source_id: str, block_bytes: int) -> _DrawFetchReply:
         """Dispatch an async draw fetch to the background loop and block."""

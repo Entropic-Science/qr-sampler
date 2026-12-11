@@ -13,6 +13,13 @@ the token is the one its uniform draw selects:
 ``cdf_hi``, ``token_rank``, ``token_prob``, ``temperature_used``,
 ``min_p_used``, ``num_candidates``, ``entropy_is_fallback``
 
+and what the draw was made of: ``sample_mean`` and ``sample_count`` (the byte
+mean and the number of bytes the amplifier read; ``null`` on the server-draw
+path), ``entropy_device`` (the card or control that served, as the entropy
+server reported it) and ``keying`` (how a server control keyed the block:
+``seed``, ``reply`` or ``nonce``). The last two are ``null`` when the server
+reported nothing, and always on a fallback token.
+
 The first token's row (``token_index`` 0) also carries ``entropy_source_used``
 and ``top_entries``: the candidates after temperature and truncation as
 ``[token_id, probability]`` pairs in descending probability, cut at the
@@ -38,6 +45,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 from pathlib import Path
@@ -116,6 +124,15 @@ def sober_row(token_index: int, record: TokenSamplingRecord) -> dict[str, Any]:
         "min_p_used": _num(record.min_p_used),
         "num_candidates": record.num_candidates,
         "entropy_is_fallback": record.entropy_is_fallback,
+        # Exact, not rounded: with the draw size it is what u was computed from.
+        "sample_mean": (
+            None
+            if record.sample_mean is None or math.isnan(record.sample_mean)
+            else float(record.sample_mean)
+        ),
+        "sample_count": record.sample_count,
+        "entropy_device": record.entropy_device,
+        "keying": record.keying,
     }
     if record.conditioning is not None:
         # Present only on conditioned tokens, so a raw request's rows keep
