@@ -107,12 +107,25 @@ StateDirectory=qr-sampler
 # comparison Pipe's no-silent-PRNG banner. The argv form is
 # `module.callable` (rsplit on '.'), NOT `module:callable` — the wrong form
 # crashes the server only AFTER minutes of engine init.
+#
+# $QR_SCHEDULER_ARGS (profile .env, empty by default) is the switch for the
+# freeze of research replies: set it to
+#   --scheduler-cls qr_sampler.engines.vllm.scheduler.YieldingScheduler
+# and, while an interactive request (owui chat, an API key marked interactive,
+# a supervised study session) is generating, every research reply
+# (qr_request_class=research) is frozen between two tokens and no research
+# sample starts; they continue when it has finished. Empty, nothing changes.
+# The scheduler subclasses vLLM internals read from vLLM 0.17.0: CONFIRM THE
+# BOX'S vLLM VERSION (`vllm --version`) and run
+# tests/test_engines/test_vllm_scheduler.py against it before turning it on.
+# Unbraced on purpose: systemd drops an empty $VAR and splits a set one into
+# words. See README "Interactive first: the freeze of research replies".
 ExecStart=/usr/bin/env vllm serve ${SHARED_MODEL_PATH} \
     --pipeline-parallel-size 4 --tensor-parallel-size 1 \
     --served-model-name ${SHARED_MODEL_NAME} \
     --host 127.0.0.1 --port 8000 \
     --max-num-seqs ${SHARED_MAX_NUM_SEQS} \
-    --scheduling-policy priority \
+    --scheduling-policy priority $QR_SCHEDULER_ARGS \
     --middleware qr_sampler.engines.vllm.health.entropy_health_middleware \
     --enable-auto-tool-choice --tool-call-parser qwen3_xml \
     --max-model-len 8192 --gpu-memory-utilization 0.92

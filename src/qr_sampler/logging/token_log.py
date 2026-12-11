@@ -44,6 +44,12 @@ Two properties the readers rely on:
 * A request id that is reused (a retried request) starts its file again at
   token 0.
 
+One row is not a token: ``{"event": "freeze", "token_index": k, "frozen_ms":
+n}`` records that the reply was frozen between tokens ``k - 1`` and ``k``
+while interactive traffic had the engine, for ``n`` milliseconds (see
+:mod:`qr_sampler.engines.vllm.freeze`). It has an ``event`` key and no
+``token_id``; readers that index token rows skip it.
+
 A write failure disables the writer for that request and is logged once. It
 never raises: the caller is the engine worker, and an exception there would
 take the shared engine down.
@@ -217,6 +223,23 @@ class TokenLogWriter:
                 handle.flush()
             except (OSError, ValueError, TypeError):
                 self._fail(f"could not write token {token_index}")
+
+    def write_event(self, row: dict[str, Any]) -> None:
+        """Write a row that is not a token (it carries an ``event`` key).
+
+        It goes after the rows written so far and before the next token's,
+        and is not counted as a token position.
+        """
+        with self._lock:
+            handle = self._file
+            if handle is None:
+                return
+            try:
+                line = json.dumps(row, separators=(",", ":"))
+                handle.write(line.encode("utf-8") + b"\n")
+                handle.flush()
+            except (OSError, ValueError, TypeError):
+                self._fail(f"could not write the {row.get('event')!r} row")
 
     def close(self) -> None:
         handle, self._file = self._file, None

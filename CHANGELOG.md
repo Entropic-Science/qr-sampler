@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — interactive first: research replies frozen between tokens
+
+#### 2026-12-11
+
+- New per-request key `qr_request_class`: `interactive` (the default, also for
+  a request that sends none) or `research`. A log argument like
+  `qr_request_id`: it changes no configuration, no config hash and nothing
+  that is sampled, and reaches the entropy server as the draw's
+  `request_class`. Any other value is refused.
+- New engine scheduler `qr_sampler.engines.vllm.scheduler.YieldingScheduler`,
+  loaded with `--scheduler-cls` (in the qr-server unit through
+  `QR_SCHEDULER_ARGS`, empty by default). While an interactive request is
+  running or waiting it preempts every running research request and admits no
+  new one; they continue when it has finished. Without the flag nothing
+  changes. Checked against vLLM 0.17.0: confirm the box's version first.
+- A frozen reply keeps its sampler state (HVH-Drift averages, token log, reply
+  id, card): the scheduler records each freeze in `QR_FREEZE_DIR` and the
+  logits processor parks the state until the request is added again. Its token
+  log gets a row `{"event": "freeze", "token_index": k, "frozen_ms": n}`.
+- `GET /health/entropy` reports `interactive_active` and `research_frozen`.
+
 ### Changed — AES-128 conditioning replaces `hash_truncate`; 4,800-byte draw
 
 #### 2026-12-11

@@ -443,6 +443,68 @@ For PRNG-vs-QRNG study sessions, flip `provenance.strict: true` in
 of logging-and-serving — a study arm must never contain unattributable bytes.
 Ship-state is `false` (availability over auditability for day-to-day serving).
 
+## Interactive first: the freeze of research replies
+
+Every request is `interactive` (a person is waiting) or `research` (nobody
+is), by its `qr_request_class` in `vllm_xargs`. A request that sends no class is
+interactive, so a client from before this change is never frozen. The class is
+a log argument like `qr_request_id`: it never enters the sampler configuration
+and changes no config hash and nothing that is sampled. It reaches Qbert0G as
+the draw context's `request_class`.
+
+`--scheduling-policy priority` only orders the waiting queue: an interactive
+request gets ahead of waiting research, but running research keeps running
+beside it. The freeze goes further. With
+
+```
+QR_SCHEDULER_ARGS=--scheduler-cls qr_sampler.engines.vllm.scheduler.YieldingScheduler
+```
+
+in the profile `.env`, while any interactive request is running or waiting the
+engine preempts every running research request (vLLM's own preemption: the
+reply keeps its tokens, gives up its KV cache and waits) and admits no new one.
+When no interactive request is left the research replies come back, vLLM
+recomputes their prefix and each continues at its next token. So a reply is
+frozen between two tokens, every research reply is treated the same way in the
+same step whatever its arm, source or card, and with no interactive traffic (or
+no research) the engine schedules exactly as without the flag.
+
+**The flag is the switch.** `QR_SCHEDULER_ARGS` empty (the default) means no
+freeze and no other change. The scheduler subclasses vLLM internals that are not
+a public API (`running`, `waiting`, `_preempt_request`, `_free_request`,
+`SchedulerOutput.preempted_req_ids`), read from **vLLM 0.17.0**. Before turning
+it on, confirm the box's vLLM version (`vllm --version`) and run
+`pytest tests/test_engines/test_vllm_scheduler.py` in the engine's environment:
+its contract tests run against the installed vLLM there (they skip elsewhere).
+With `--async-scheduling` in effect a preempted reply may have a token in
+flight; vLLM's own preemption has the same case, but check a frozen reply's
+token log on the box before relying on it.
+
+What a freeze keeps:
+
+- **The sampler state.** The scheduler records each freeze of a request that
+  has a `qr_request_id` in `QR_FREEZE_DIR` (default `/tmp/qr_sampler_freeze`,
+  one small file per frozen request, deleted when the request finishes). When
+  vLLM removes the frozen request from the batch, the logits processor parks
+  its state (the HVH-Drift averages, the open token log, the reply id) instead
+  of dropping it, and restores it when the request is added again. The
+  scheduler and the logits processor run in different processes on this box
+  (pipeline parallelism), which is why the record is a file. A request without
+  a `qr_request_id` is frozen all the same and behaves as after any preemption:
+  its state is rebuilt.
+- **Freshness.** Every client pins prefetch off, so the bytes of the token after
+  a freeze are measured when that token is sampled, never during the freeze.
+- **The card.** A parked reply sends no `end_of_reply`, so Qbert0G keeps it on
+  its card.
+
+How a freeze is recorded: on its return the reply's token log gets one row
+`{"event": "freeze", "token_index": k, "frozen_ms": n}` (frozen between tokens
+`k - 1` and `k`, for `n` ms), and `GET /health/entropy` reports
+`interactive_active` (`null` without the scheduler) and `research_frozen` (how
+many research requests are held back). A client whose research stream has gone
+quiet keeps waiting while `research_frozen` is above zero; a frozen reply is not
+a failed one.
+
 ## `GET /health/entropy` — the passive health route
 
 The shared unit wires `--middleware

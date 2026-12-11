@@ -6,6 +6,14 @@ names its file (see :mod:`qr_sampler.logging.token_log`). They travel in
 :class:`~qr_sampler.config.model.QRSamplerConfig`: a logged request resolves
 to the same configuration, the same config hash and the same shared amplifier
 as an unlogged one, so asking for the log cannot change what is sampled.
+
+``qr_request_class`` is the same kind of argument: ``interactive`` (a person
+is waiting for the reply) or ``research`` (nobody is). Absent means
+``interactive``, so a client from before the class existed is never frozen.
+It decides only whether the engine's scheduler may freeze the reply between
+two tokens while an interactive request is generating
+(:mod:`qr_sampler.engines.vllm.scheduler`); it reaches the entropy server as
+the draw context's ``request_class`` and changes nothing that is sampled.
 """
 
 from __future__ import annotations
@@ -18,7 +26,13 @@ if TYPE_CHECKING:
 
 LOG_FLAG_KEY = "qr_token_log"
 REQUEST_ID_KEY = "qr_request_id"
-LOG_ARG_KEYS: frozenset[str] = frozenset({LOG_FLAG_KEY, REQUEST_ID_KEY})
+REQUEST_CLASS_KEY = "qr_request_class"
+LOG_ARG_KEYS: frozenset[str] = frozenset({LOG_FLAG_KEY, REQUEST_ID_KEY, REQUEST_CLASS_KEY})
+
+INTERACTIVE = "interactive"
+RESEARCH = "research"
+#: The values ``qr_request_class`` may take.
+REQUEST_CLASSES: tuple[str, ...] = (INTERACTIVE, RESEARCH)
 
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@=+-]{0,199}$")
 _TRUE = frozenset({"1", "true", "yes", "on"})
@@ -26,7 +40,8 @@ _FALSE = frozenset({"0", "false", "no", "off", ""})
 
 
 class TokenLogArgError(ValueError):
-    """``qr_token_log`` or ``qr_request_id`` has a value that cannot be used."""
+    """``qr_token_log``, ``qr_request_id`` or ``qr_request_class`` has a value
+    that cannot be used."""
 
 
 def _as_bool(value: Any) -> bool:
@@ -43,6 +58,48 @@ def _as_bool(value: Any) -> bool:
     raise TokenLogArgError(f"{LOG_FLAG_KEY} must be true or false, got {value!r}")
 
 
+def request_id_of(extra_args: Mapping[str, Any] | None) -> str | None:
+    """The request's valid ``qr_request_id``, or ``None`` (absent or invalid).
+
+    Never raises: for the scheduler and the freeze registry, which act on a
+    request already validated by :func:`parse_log_args` at the API server.
+    """
+    raw_id = (extra_args or {}).get(REQUEST_ID_KEY)
+    if isinstance(raw_id, str) and _REQUEST_ID.fullmatch(raw_id) and ".." not in raw_id:
+        return raw_id
+    return None
+
+
+def parse_request_class(extra_args: Mapping[str, Any] | None) -> str | None:
+    """The request's ``qr_request_class`` as sent, or ``None`` when absent.
+
+    ``None`` is read as :data:`INTERACTIVE` everywhere; it is kept apart so
+    that a request which names no class reaches the entropy server exactly as
+    before (``request_class`` empty).
+
+    Raises:
+        TokenLogArgError: On any value other than ``interactive`` or
+            ``research``.
+    """
+    raw = (extra_args or {}).get(REQUEST_CLASS_KEY)
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or raw not in REQUEST_CLASSES:
+        raise TokenLogArgError(
+            f"{REQUEST_CLASS_KEY} must be one of {', '.join(REQUEST_CLASSES)}, got {raw!r}"
+        )
+    return raw
+
+
+def is_research(extra_args: Mapping[str, Any] | None) -> bool:
+    """Whether a request is in the research class. Never raises.
+
+    Only the exact value ``research`` counts: anything else, an invalid value
+    included, is interactive, so a request is never frozen by mistake.
+    """
+    return (extra_args or {}).get(REQUEST_CLASS_KEY) == RESEARCH
+
+
 def parse_log_args(extra_args: Mapping[str, Any] | None) -> tuple[bool, str | None]:
     """``(log wanted, request id)`` from a request's ``extra_args``.
 
@@ -51,10 +108,12 @@ def parse_log_args(extra_args: Mapping[str, Any] | None) -> tuple[bool, str | No
 
     Raises:
         TokenLogArgError: On a non-boolean ``qr_token_log``, a request id that
-            is not a safe file name, or a log request with no id.
+            is not a safe file name, a log request with no id, or a
+            ``qr_request_class`` that is not ``interactive`` or ``research``.
     """
     if not extra_args:
         return False, None
+    parse_request_class(extra_args)
     wanted = _as_bool(extra_args.get(LOG_FLAG_KEY, False))
     raw_id = extra_args.get(REQUEST_ID_KEY)
     request_id: str | None = None
@@ -71,9 +130,16 @@ def parse_log_args(extra_args: Mapping[str, Any] | None) -> tuple[bool, str | No
 
 
 __all__ = [
+    "INTERACTIVE",
     "LOG_ARG_KEYS",
     "LOG_FLAG_KEY",
+    "REQUEST_CLASSES",
+    "REQUEST_CLASS_KEY",
     "REQUEST_ID_KEY",
+    "RESEARCH",
     "TokenLogArgError",
+    "is_research",
     "parse_log_args",
+    "parse_request_class",
+    "request_id_of",
 ]

@@ -657,6 +657,12 @@ after temperature and truncation as `[token_id, probability]` pairs, most
 probable first, cut at the smallest set holding 0.9995 of the probability. Later
 lines leave the candidate list out, which keeps a line under about 650 bytes.
 
+One line is not a token: a reply frozen between two tokens by the engine's
+YieldingScheduler gets, when it comes back, the line
+`{"event": "freeze", "token_index": k, "frozen_ms": n}` (frozen before token
+`k`, for `n` milliseconds). It has `event` and no `token_id`; a reader of token
+lines skips it.
+
 The reference fields are on every row of a byte-path token. A fallback token's
 row, and a row on the server-draw path, has none of them.
 
@@ -713,6 +719,7 @@ Environment-only settings (read outside the config model):
 | `QR_LOG_LEVEL` | `qr_log_level` | `summary` | Logging: `none`, `summary`, `full` |
 | `QR_DIAGNOSTIC_MODE` | `qr_diagnostic_mode` | `false` | Store all token records in memory |
 | — | `qr_token_log`, `qr_request_id` | off | Write this request's per-token log to `<QR_TOKEN_LOG_DIR>/<request id>.jsonl` (see [Per-request token log](#per-request-token-log)). Log controls only: they are not configuration and do not change the config hash or what is sampled. `qr_request_id` is also the reply's identity: every draw sends it to the entropy server (which keeps one card per reply), and the end of the request releases it. A request without one gets a random id when it is added. |
+| — | `qr_request_class` | `interactive` | `interactive` or `research`. With the engine's YieldingScheduler on (`--scheduler-cls qr_sampler.engines.vllm.scheduler.YieldingScheduler`, see [deployments/qr-server/README.md](deployments/qr-server/README.md#interactive-first-the-freeze-of-research-replies)) a research reply is frozen between two tokens while an interactive request is generating. A log argument like `qr_request_id`: not configuration, no config hash change, nothing sampled changes; it reaches the entropy server as the draw's `request_class` (empty when the request sends none). |
 
 ---
 

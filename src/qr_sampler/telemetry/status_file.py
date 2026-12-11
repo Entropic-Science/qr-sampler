@@ -50,6 +50,12 @@ _DEFAULT_BASENAME = "qr_entropy_status.json"
 _PERF_FILE_ENV_VAR = "QR_SAMPLER_PERF_FILE"
 _PERF_DEFAULT_BASENAME = "qr_sampler_perf_status.json"
 
+# Third channel: the freeze of research replies, written by the
+# YieldingScheduler (EngineCore) and surfaced as ``interactive_active`` /
+# ``research_frozen`` by /health/entropy (APIServer).
+_FREEZE_FILE_ENV_VAR = "QR_SAMPLER_FREEZE_FILE"
+_FREEZE_DEFAULT_BASENAME = "qr_sampler_freeze_status.json"
+
 
 def _resolve_path(env_var: str, default_basename: str) -> str | None:
     raw = os.environ.get(env_var)
@@ -72,6 +78,11 @@ def status_file_path() -> str | None:
 def perf_file_path() -> str | None:
     """Resolve the perf-status path (``QR_SAMPLER_PERF_FILE``), or ``None``."""
     return _resolve_path(_PERF_FILE_ENV_VAR, _PERF_DEFAULT_BASENAME)
+
+
+def freeze_file_path() -> str | None:
+    """Resolve the freeze-status path (``QR_SAMPLER_FREEZE_FILE``), or ``None``."""
+    return _resolve_path(_FREEZE_FILE_ENV_VAR, _FREEZE_DEFAULT_BASENAME)
 
 
 def _write_json(path: str | None, payload: dict[str, Any]) -> bool:
@@ -176,3 +187,16 @@ def write_perf_status(payload: dict[str, Any]) -> bool:
 def read_perf_status() -> dict[str, Any] | None:
     """Read the last sampling-perf aggregate, or ``None`` (miss/disabled)."""
     return _read_json(perf_file_path())
+
+
+def write_freeze_status(*, interactive_active: bool, research_frozen: int) -> bool:
+    """Atomically persist the scheduler's freeze state. Never raises."""
+    return _write_json(
+        freeze_file_path(),
+        {"interactive_active": bool(interactive_active), "research_frozen": int(research_frozen)},
+    )
+
+
+def read_freeze_status() -> dict[str, Any] | None:
+    """Read the last freeze state, or ``None`` (no scheduler, miss, disabled)."""
+    return _read_json(freeze_file_path())
