@@ -76,6 +76,7 @@ def _record(**over: Any) -> TokenSamplingRecord:
         "token_rank": 1,
         "token_prob": 0.2,
         "num_candidates": 3,
+        "choice_entropy": 1.0296530140645737,
         "config_hash": "abc",
         "min_p_used": 0.1,
         "cdf_lo": 0.1,
@@ -221,13 +222,14 @@ class TestRows:
             "temperature_used": 1.0,
             "min_p_used": 0.1,
             "num_candidates": 3,
+            "choice_entropy": 1.029653014,
             "entropy_is_fallback": False,
             "sample_mean": 127.5,
             "sample_count": None,
             "entropy_device": None,
             "keying": None,
         }
-        assert len(json.dumps(row, separators=(",", ":"))) < 340
+        assert len(json.dumps(row, separators=(",", ":"))) < 370
 
     def test_a_row_says_what_the_draw_was_made_of(self) -> None:
         row = sober_row(

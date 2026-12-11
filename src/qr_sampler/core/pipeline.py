@@ -681,6 +681,9 @@ class SamplingPipeline:
             token_prob=selection.token_prob,
             num_candidates=selection.num_candidates,
             config_hash=hash_str,
+            # The distribution the draw selected from, whatever served the
+            # bytes: a fallback token carries it as well.
+            choice_entropy=selection.choice_entropy,
             varentropy=temp_diag.get("varentropy"),
             min_p_used=selection.diagnostics.get("min_p_used"),
             preset_active=active_config.preset,

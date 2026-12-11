@@ -25,12 +25,21 @@ class TokenSamplingRecord:
             server-draw path).
         u_value: Uniform value from amplification, in (0, 1).
         temperature_strategy: Name of the temperature strategy used.
-        shannon_entropy: Shannon entropy of the logit distribution (nats).
+        shannon_entropy: Shannon entropy (nats) of the model's distribution
+            as the temperature strategy saw it, before the sampler acts: no
+            temperature, no truncation. It describes the model.
         temperature_used: Final temperature applied.
         token_id: Vocabulary index of the selected token.
         token_rank: Rank of selected token (0 = most probable).
         token_prob: Probability of the selected token.
         num_candidates: Number of tokens surviving filtering.
+        choice_entropy: Effective choice entropy ``-sum q ln q`` (nats) of the
+            final distribution the draw selected from, after temperature,
+            min-p, top-k, top-p and renormalisation; ``exp`` of it is the
+            effective number of choices. 0.0 with one candidate (and on the
+            greedy path). It describes what the draw could move, unlike
+            ``shannon_entropy``, and it does not depend on ``u`` or on which
+            source served the bytes, so a fallback token carries it too.
         config_hash: 16-char SHA-256 prefix of the active config.
         varentropy: Varentropy ``VH`` of the logit distribution (HVH-Drift only).
         min_p_used: Effective per-token min-p threshold applied by the selector.
@@ -114,6 +123,11 @@ class TokenSamplingRecord:
 
     # Config snapshot
     config_hash: str
+
+    # Effective choice entropy of the distribution the draw selected from
+    # (nats). The pipeline always sets it; ``None`` only on a record built
+    # elsewhere that never saw a selection.
+    choice_entropy: float | None = field(default=None)
 
     # Optional HVH-Drift / preset diagnostics. ``None`` for non-HVH strategies
     # so existing call sites and downstream consumers stay backward-compatible.

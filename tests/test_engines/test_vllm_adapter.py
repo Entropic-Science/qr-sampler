@@ -1265,3 +1265,94 @@ class TestRawReference:
                 adapter.validate_params(MockSamplingParams(extra_args={"qr_reference": "frozen"}))
         finally:
             adapter.close()
+
+
+# ---------------------------------------------------------------------------
+# Tests: effective choice entropy passes through the adapter
+# ---------------------------------------------------------------------------
+
+
+class TestChoiceEntropy:
+    """``choice_entropy`` reaches the record and the token log row on every
+    sampled path; a bypassed row is sampled natively and has neither."""
+
+    _LOGITS = np.array([[5.0, 4.0, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0, -4.0]])
+
+    @staticmethod
+    def _rows(path: Any) -> list[dict[str, Any]]:
+        import json
+
+        return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+
+    def _run(self, adapter: VLLMAdapter, extra: dict[str, Any]) -> None:
+        params = MockSamplingParams(extra_args=extra)
+        adapter.update_state(
+            MockBatchUpdate(added=[MockAddedRequest(req_index=0, sampling_params=params)])
+        )
+        adapter.apply(self._LOGITS.copy())
+        adapter.update_state(MockBatchUpdate(removed=[0]))
+
+    def test_the_row_carries_the_entropy_of_the_sampled_distribution(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import math
+
+        monkeypatch.setenv("QR_TOKEN_LOG_DIR", str(tmp_path))
+        adapter = _make_adapter(diagnostic_mode=True)
+        try:
+            self._run(adapter, {"qr_token_log": True, "qr_request_id": "ce", "qr_top_k": 0})
+            (record,) = adapter.sampling_logger.get_diagnostic_data()
+        finally:
+            adapter.close()
+        q = np.exp(self._LOGITS[0] / record.temperature_used)
+        q = q / q.sum()
+        expected = float(-(q * np.log(q)).sum())
+        assert record.choice_entropy == pytest.approx(expected, rel=1e-9)
+        assert 0.0 < record.choice_entropy < math.log(10)
+        (row,) = self._rows(tmp_path / "ce.jsonl")
+        assert row["choice_entropy"] == pytest.approx(expected, rel=1e-9)
+
+    def test_the_greedy_path_logs_zero(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("QR_TOKEN_LOG_DIR", str(tmp_path))
+        adapter = _make_adapter(diagnostic_mode=True)
+        try:
+            self._run(
+                adapter,
+                {"qr_token_log": True, "qr_request_id": "greedy", "qr_fixed_temperature": 0.0},
+            )
+            (record,) = adapter.sampling_logger.get_diagnostic_data()
+        finally:
+            adapter.close()
+        assert record.token_id == 0 and record.num_candidates == 1
+        assert record.choice_entropy == 0.0
+        (row,) = self._rows(tmp_path / "greedy.jsonl")
+        assert row["choice_entropy"] == 0.0
+
+    def test_a_bypassed_row_has_no_record(self) -> None:
+        adapter = _make_adapter(diagnostic_mode=True)
+        try:
+            self._run(adapter, {"qr_bypass": True})
+            assert adapter.sampling_logger.get_diagnostic_data() == []
+        finally:
+            adapter.close()
+
+    def test_a_fallback_row_carries_it(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("QR_TOKEN_LOG_DIR", str(tmp_path))
+        _sample_one(
+            _ReferenceServerSource(applied=""),
+            qr_reference="frozen",
+            qr_request_id="fb",
+            qr_token_log=True,
+        )
+        _sample_one(
+            _ReferenceServerSource(), qr_reference="frozen", qr_request_id="ok", qr_token_log=True
+        )
+        (fallback_row,) = self._rows(tmp_path / "fb.jsonl")
+        (row,) = self._rows(tmp_path / "ok.jsonl")
+        assert fallback_row["entropy_is_fallback"] and not row["entropy_is_fallback"]
+        assert fallback_row["choice_entropy"] > 0.0
+        assert fallback_row["choice_entropy"] == pytest.approx(row["choice_entropy"], rel=1e-9)

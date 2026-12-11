@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — effective choice entropy per token
+
+#### 2026-12-11
+
+- Every token record and every token log row carries `choice_entropy`: the
+  entropy in nats, `-sum q ln q`, of the distribution the draw selected from
+  (after temperature, min-p, top-k, top-p and renormalisation).
+  `exp(choice_entropy)` is the effective number of choices; a token with one
+  candidate, and the greedy path, give 0.0. A fallback token carries it too.
+  `shannon_entropy` (the model's distribution before the sampler acts) is
+  unchanged. The selector computes it from the candidate probabilities it
+  already holds; which token is selected does not change.
+- The qthought voice preset's comment no longer presents the chat's creative
+  top-p guard as current: the chat has dropped it. qr-sampler sends no guard
+  of its own; the preset's own `top_p` is unchanged.
+
 ### Added — interactive first: research replies frozen between tokens
 
 #### 2026-12-11

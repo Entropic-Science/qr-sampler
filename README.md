@@ -642,6 +642,7 @@ line, one line per token:
 | `u_value` | The uniform draw that selected it |
 | `cdf_lo`, `cdf_hi` | The token's bracket: candidates are laid end to end in descending probability, and the token is the one whose bracket holds `u_value` |
 | `temperature_used`, `min_p_used`, `num_candidates` | The sampling settings in force for this token |
+| `choice_entropy` | The effective choice entropy of this token, in nats: `-sum q ln q` over the distribution `q` the draw selected from, after temperature, min-p, top-k, top-p and renormalisation. `exp(choice_entropy)` is the effective number of choices; one candidate gives 0.0. It depends on the distribution alone, not on `u` or on the source, so a fallback token has it too. It is not the model's entropy before the sampler acts (`shannon_entropy` on the in-process record), which the log does not carry |
 | `entropy_is_fallback` | Whether this draw came from the fallback source |
 | `sample_mean`, `sample_count` | The mean of the bytes the draw was made of, and how many there were (`null` on the server-draw path) |
 | `entropy_device` | The card or control that served the bytes, as the entropy server reported it (`null` when it reported none, and on a fallback token) |

@@ -11,7 +11,14 @@ the token is the one its uniform draw selects:
 
 ``token_index``, ``token_id``, ``timestamp_ns``, ``u_value``, ``cdf_lo``,
 ``cdf_hi``, ``token_rank``, ``token_prob``, ``temperature_used``,
-``min_p_used``, ``num_candidates``, ``entropy_is_fallback``
+``min_p_used``, ``num_candidates``, ``choice_entropy``, ``entropy_is_fallback``
+
+``choice_entropy`` is the effective choice entropy ``-sum q ln q`` in nats of
+the distribution the draw selected from (after temperature, min-p, top-k,
+top-p and renormalisation; 0.0 with one candidate), and ``exp`` of it is the
+effective number of choices. It differs from the record's
+``shannon_entropy``, the entropy of the model's distribution before the
+sampler acts, which the log does not carry. A fallback token has it too.
 
 and what the draw was made of: ``sample_mean`` and ``sample_count`` (the byte
 mean and the number of bytes the amplifier read; ``null`` on the server-draw
@@ -137,6 +144,7 @@ def sober_row(token_index: int, record: TokenSamplingRecord) -> dict[str, Any]:
         "temperature_used": _num(record.temperature_used),
         "min_p_used": _num(record.min_p_used),
         "num_candidates": record.num_candidates,
+        "choice_entropy": _num(record.choice_entropy),
         "entropy_is_fallback": record.entropy_is_fallback,
         # Exact, not rounded: with the draw size it is what u was computed from.
         "sample_mean": (
