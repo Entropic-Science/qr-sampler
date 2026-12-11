@@ -305,7 +305,7 @@ class TestPipelineDelegation:
         monkeypatch.delenv("QR_PRESET", raising=False)
         with caplog.at_level(logging.WARNING, logger="qr_sampler"):
             adapter = VLLMAdapter(vllm_config=None)
-            assert adapter.default_config.sample_count == 10000
+            assert adapter.default_config.sample_count == 4800
             assert adapter.default_config.signal_amplifier_type == "zscore_mean"
             adapter.close()
             assert not [r for r in caplog.records if "QR_PRESET" in r.getMessage()]

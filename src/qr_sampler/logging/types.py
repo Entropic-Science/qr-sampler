@@ -150,7 +150,7 @@ class TokenSamplingRecord:
     top_entries: tuple[tuple[int, float], ...] | None = field(default=None)
 
     # Canonical string of the conditioning the entropy server applied to
-    # this token's bytes (e.g. ``hash_truncate;sha256;128;16``). ``None``
+    # this token's bytes (e.g. ``aes128;00000000000000000000000000000000;80``). ``None``
     # for raw bytes, for the server-draw path, and for a token the local
     # fallback source served.
     conditioning: str | None = field(default=None)

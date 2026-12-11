@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — AES-128 conditioning replaces `hash_truncate`; 4,800-byte draw
+
+#### 2026-12-11
+
+- `qr_conditioning_mode` accepts `raw` (the process default, unchanged) and
+  `aes128`, the conditioning the ANU QRNG service publishes: the entropy
+  server encrypts each 16-byte raw block on its own with AES-128 under one
+  public key and serves only the first `(128 - discard_bits) / 8` bytes of
+  each output block. No chaining, no mixing with earlier reads.
+- New per-request keys `qr_conditioning_key` (32 hexadecimal characters,
+  default all zeros) and `qr_conditioning_discard_bits` (64 to 120 in steps
+  of 8, default 80: 6 bytes per block). The key is public: echoed, recorded,
+  never redacted. A discard outside the set is refused with "Bits discarded
+  must be a whole number of bytes between 64 and 120. Serving more than half
+  of each block may compromise the integrity of the signal."
+- Retired: `hash_truncate` and its keys `qr_conditioning_hash`,
+  `qr_conditioning_in_bytes`, `qr_conditioning_keep_bytes`. A request that
+  names any of them is refused at validation (a 400 from the API process)
+  with a message that names `aes128`; it is never served raw or AES bytes in
+  its place.
+- The gRPC metadata is `qr-conditioning: aes128`, `qr-conditioning-key`,
+  `qr-conditioning-discard-bits`; the server's echo
+  `qr-conditioning-applied` must equal `aes128;<key>;<discard_bits>`, or the
+  bytes are refused and the token is a labelled fallback. The token record
+  and token-log row carry that string; a fallback token carries none.
+- `sample_count` defaults to 4,800 (was 10,000): 800 AES blocks per token,
+  12,800 raw bytes at the default discard. Every client still sends it.
+- `deployments/qr-server`: the env example, the README and the conditioning
+  section of `qbert0g.config.yaml.example` describe AES-128.
+
 ### Changed — the shared-engine profile carries no process preset
 
 #### 2026-11-24

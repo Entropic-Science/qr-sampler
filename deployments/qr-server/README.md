@@ -219,7 +219,7 @@ pre-initialised (union with the list above) and are selected per-request via
 `qr_entropy_source_type: "<instance name>"`; the instance name is carried
 end-to-end in diagnostics, so a PRNG lane is loudly labelled, never laundered.
 
-## Raw or hashed entropy, per request
+## Raw or AES-conditioned entropy, per request
 
 dragonfly-0's raw bytes are not uniform (byte mean near 125, block means
 several times more spread than independent bytes allow), and a byte-mean
@@ -229,20 +229,26 @@ request:
 
 | Mode | Request keys | What it does |
 |---|---|---|
-| Hashed | `qr_conditioning_mode: hash_truncate` (+ optional `qr_conditioning_hash`, `qr_conditioning_in_bytes`, `qr_conditioning_keep_bytes`) | Qbert0G hashes its raw read block by block and serves only the head of each digest. The served bytes are uniform; defaults are SHA-256 over 128 raw bytes, 16 kept (80,000 raw bytes per 10,000-byte token). |
+| AES-128 | `qr_conditioning_mode: aes128` (+ optional `qr_conditioning_key`, `qr_conditioning_discard_bits`) | Qbert0G encrypts its raw read with AES-128, one 16-byte block at a time under one public key, and serves only the first `(128 - discard_bits) / 8` bytes of each output block: the ANU QRNG service's conditioning. No chaining, no mixing with earlier reads. The served bytes are uniform; the defaults are the all-zero key and 80 bits discarded (6 bytes per block: 12,800 raw bytes per 4,800-byte token). |
 | Raw with a matched control | `qr_conditioning_mode: raw` (default) on the quantum arm; `qr_entropy_source_type: qbert_prng_resample` on the control arm | Both arms see the same non-uniform byte statistics: the control replays seeded windows of a frozen recorded dragonfly-0 pool. |
 
-Hashed needs the byte-path amplifier (`qr_signal_amplifier_type: zscore_mean`
+AES-128 needs the byte-path amplifier (`qr_signal_amplifier_type: zscore_mean`
 with `qr_zscore_calibration_samples: 0`): server-integrated draws are
 referenced to the raw device fingerprint and are refused with conditioning.
-At least half of every digest is always discarded (`keep_bytes` at most half
-the digest size, `in_bytes` at least twice `keep_bytes`); a request that asks
-for more is refused, because serving more of a digest may compromise the
-integrity of the signal. The
-entropy server echoes the conditioning it applied and qr-sampler refuses bytes
-without a matching echo, so a daemon that predates conditioning produces a
-labelled fallback token, never raw bytes passed off as hashed. Each token's
-record (and its token-log row) carries the applied conditioning.
+The key is exactly 32 hexadecimal characters and is public: it is echoed and
+recorded, never treated as a secret. Bits discarded are a whole number of
+bytes between 64 and 120; a request that asks for fewer is refused, because
+serving more than half of each block may compromise the integrity of the
+signal. The entropy server echoes what it applied
+(`qr-conditioning-applied: aes128;<key>;<bits>`) and qr-sampler refuses bytes
+without a matching echo, so a daemon that predates AES conditioning produces
+a labelled fallback token, never raw bytes passed off as conditioned. Each
+token's record (and its token-log row) carries the applied conditioning.
+
+`hash_truncate` (SHA-256, SHA-512, SHA3-256, BLAKE2b) was retired. A request
+that names it, or one of `qr_conditioning_hash`, `qr_conditioning_in_bytes`,
+`qr_conditioning_keep_bytes`, is refused with a message that names the
+replacement.
 
 ## Process defaults: none of any application's
 
@@ -251,7 +257,7 @@ the defaults that every request merges over, so whatever a request leaves
 unset is inherited from it. This profile used to carry
 `QR_PRESET=qthought_think`, and the other callers silently inherited its
 `server` amplifier, its 6,000-byte draw and its 200 calibration draws. The
-engine's defaults are now the library's own (`zscore_mean`, 10,000 bytes per
+engine's defaults are now the library's own (`zscore_mean`, 4,800 bytes per
 token, no calibration, fixed T=1), and the rule for every caller is: send the
 whole envelope. qr-llm-api, qr-llm-owui and qr-llm-evals each pin the
 amplifier, the calibration count, `qr_sample_count` and the conditioning in

@@ -267,9 +267,8 @@ def conditioning_kwargs(config: QRSamplerConfig, source: EntropySource) -> dict[
     """
     conditioning = conditioning_of(
         config.conditioning_mode,
-        config.conditioning_hash,
-        config.conditioning_in_bytes,
-        config.conditioning_keep_bytes,
+        config.conditioning_key,
+        config.conditioning_discard_bits,
     )
     if conditioning.is_raw:
         return {}

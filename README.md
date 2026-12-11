@@ -76,7 +76,7 @@ Engine adapter calls pipeline.sample_token(logits_1d)
   │
   ├─ Entropy source ───────────── Fetch fresh random bytes
   │   (gRPC / system / timing /       just-in-time, after logits exist
-  │    openentropy / custom)          (10,000 bytes per token by default)
+  │    openentropy / custom)          (4,800 bytes per token by default) 
   │
   ├─ Signal amplification ─────── Convert the bytes → one float u ∈ (0,1)
   │   (z-score or ECDF)               via statistical aggregation
@@ -435,31 +435,33 @@ Per-request stateful: a ring buffer of the last `rba_buffer_n` emitted token ids
 
 ---
 
-## Raw or hashed entropy
+## Raw or AES-conditioned entropy
 
 A physical entropy device is not a perfect uniform source. The Dragonfly card this project runs on has a byte mean near 125 instead of 127.5, and its block means spread several times wider than independent bytes would. The default amplifier compares each token's byte mean with the ideal 127.5, so on raw bytes the draw `u` is skewed: measured on the live card, about 70% of draws fall below 0.1. An experiment that compares such a quantum arm with a uniform pseudo-random arm measures the device's byte histogram, not the source of the randomness. There are two ways to make the comparison fair. Both are selected per request and need a gRPC entropy server that implements them ([Qbert0G](https://github.com/Entropic-Science/Qbert0G) does).
 
-### Option 1: hashed (`hash_truncate`)
+### Option 1: AES-128 (`aes128`)
 
 ```json
 {"extra_args": {
-  "qr_conditioning_mode": "hash_truncate",
-  "qr_conditioning_hash": "sha256",
-  "qr_conditioning_in_bytes": 128,
-  "qr_conditioning_keep_bytes": 16,
+  "qr_conditioning_mode": "aes128",
+  "qr_conditioning_key": "00000000000000000000000000000000",
+  "qr_conditioning_discard_bits": 80,
+  "qr_sample_count": 4800,
   "qr_signal_amplifier_type": "zscore_mean",
   "qr_zscore_calibration_samples": 0
 }}
 ```
 
-The entropy server hashes its raw read in blocks of `in_bytes` and serves the first `keep_bytes` of each digest. The served bytes are uniform whatever the device's own distribution is, so the quantum arm can be compared directly with any uniform pseudo-random arm. At the defaults one served byte costs 8 raw bytes: a 10,000-byte token reads 80,000 bytes from the device, which adds no measurable latency on a PCIe card.
+This is the conditioning the ANU QRNG service publishes. The entropy server cuts its raw read into 16-byte blocks, encrypts each block on its own with AES-128 under one key, and serves the first `(128 - discard_bits) / 8` bytes of each output block. There is no chaining, no counter, no mixing with earlier reads and no key renewal: each served byte depends on its own raw block and the key only. The served bytes are uniform whatever the device's own distribution is, so the quantum arm can be compared directly with any uniform pseudo-random arm. At the defaults (the all-zero key, 80 bits discarded) every block yields 6 bytes: the standard 4,800-byte token reads 12,800 bytes from the device. qr-sampler never encrypts; the transform runs on the server.
 
 Two rules are fixed in code, here and in the server, and cannot be configured away:
 
-- **At least half of every digest is discarded**: `keep_bytes` is at most half the digest size (16 for `sha256` and `sha3_256`, 32 for `sha512` and `blake2b`). Serving more than half of a digest may compromise the integrity of the signal, so such a setting is refused with an error that says so.
-- **Every block holds at least twice the bytes it yields**: `in_bytes` is at least `2 * keep_bytes`.
+- **The key is exactly 128 bits**, written as 32 hexadecimal characters (either case; lower case in every echo and record). The key is public: it is echoed by the server and written to every token record, and it is never treated as a secret.
+- **At least half of every block is discarded**: `qr_conditioning_discard_bits` is one of 64, 72, 80, 88, 96, 104, 112, 120. Any other value is refused with: "Bits discarded must be a whole number of bytes between 64 and 120. Serving more than half of each block may compromise the integrity of the signal."
 
-The server echoes the conditioning it applied and qr-sampler refuses bytes without a matching echo, so a server that predates conditioning produces a labelled fallback token and never raw bytes passed off as hashed. Each token's record and token-log row carries the applied conditioning. Hashing is refused with the `server` amplifier (its draws are referenced to the raw device fingerprint), with calibration draws, with a seed, and on any source that is not a gRPC entropy server.
+The server echoes the conditioning it applied (`aes128;<key>;<discard_bits>`) and qr-sampler refuses bytes without a matching echo, so a server that predates AES conditioning produces a labelled fallback token and never raw bytes passed off as conditioned. Each token's record and token-log row carries the applied conditioning; a fallback token carries none. Conditioning is refused with the `server` amplifier (its draws are referenced to the raw device fingerprint), with calibration draws, and on any source that is not a gRPC entropy server (the in-engine seeded source included).
+
+`hash_truncate` (SHA-256, SHA-512, SHA3-256, BLAKE2b) was retired. A request that names it, or one of `qr_conditioning_hash`, `qr_conditioning_in_bytes`, `qr_conditioning_keep_bytes`, is refused with "`hash_truncate` conditioning (SHA-256, SHA-512, SHA3-256, BLAKE2b) was retired. Use mode `aes128` with a key and the bits discarded." It is never served raw or AES bytes in its place.
 
 ### Option 2: raw, with a matched control (`prng_resample`)
 
@@ -480,9 +482,9 @@ What to know before choosing this option:
 
 - The pool is a snapshot and the device drifts. On the live card the raw quantum z-mean was -2.2 while the pool recorded hours earlier gave -2.8. The match is close, not exact; record a fresh pool under a new name between study runs.
 - Both arms are skewed the same way, so the sampler behaves more greedily than its temperature suggests in both. The comparison is fair, but neither arm samples from the distribution the temperature strategy intends.
-- The control can also be hashed (`hash_truncate` applies to it like to any gRPC source), which gives a third arm: hashed pseudo-random bytes from the same pipeline.
+- The control can also be AES-conditioned (`aes128` applies to it like to any gRPC source), which gives a third arm: conditioned pseudo-random bytes from the same pipeline.
 
-Hashed is the mode the Entropic Science applications use by default (qr-llm-api, qr-llm-owui, qr-llm-evals). The matched control is available here and in Qbert0G for experiments that must keep the raw bytes; qr-llm-evals does not offer it.
+AES-128 is the mode the Entropic Science applications use by default (qr-llm-api, qr-llm-owui, qr-llm-evals). The matched control is available here and in Qbert0G for experiments that must keep the raw bytes; qr-llm-evals does not offer it.
 
 ## Presets
 
@@ -647,13 +649,12 @@ Environment-only settings (read outside the config model):
 | `QR_SIGNAL_AMPLIFIER_TYPE` | `qr_signal_amplifier_type` | `zscore_mean` | Signal amplification algorithm (`server` = server-draw mode) |
 | `QR_DRAW_SOURCE_ID` | `qr_draw_source_id` | *(empty)* | Source id for server-integrated draws (empty = server's API-key binding) |
 | `QR_DRAW_BLOCK_BYTES` | `qr_draw_block_bytes` | `0` | Raw block size for server-integrated draws (`0` = server default) |
-| `QR_SAMPLE_COUNT` | `qr_sample_count` | `10000` | Entropy bytes fetched per token |
+| `QR_SAMPLE_COUNT` | `qr_sample_count` | `4800` | Entropy bytes fetched per token (800 AES blocks at the default discard) |
 | `QR_POPULATION_MEAN` | `qr_population_mean` | `127.5` | Null-hypothesis mean for byte values |
 | `QR_POPULATION_STD` | `qr_population_std` | `73.612...` | Population std for uniform [0, 255] |
-| `QR_CONDITIONING_MODE` | `qr_conditioning_mode` | `raw` | `raw` serves the device's measured bytes; `hash_truncate` has the entropy server hash its raw read block by block and serve only the head of each digest (uniform bytes). gRPC sources and byte-path amplifiers only |
-| `QR_CONDITIONING_HASH` | `qr_conditioning_hash` | `sha256` | `hash_truncate`: `sha256`, `sha512`, `sha3_256` or `blake2b` |
-| `QR_CONDITIONING_IN_BYTES` | `qr_conditioning_in_bytes` | `128` | `hash_truncate`: raw bytes hashed per digest (at least 2 x keep) |
-| `QR_CONDITIONING_KEEP_BYTES` | `qr_conditioning_keep_bytes` | `16` | `hash_truncate`: leading digest bytes served (at most half the digest) |
+| `QR_CONDITIONING_MODE` | `qr_conditioning_mode` | `raw` | `raw` serves the device's measured bytes; `aes128` has the entropy server encrypt its raw read with AES-128 block by block and serve only the head of each output block (uniform bytes). gRPC sources and byte-path amplifiers only |
+| `QR_CONDITIONING_KEY` | `qr_conditioning_key` | `00000000000000000000000000000000` | `aes128`: the public 128-bit key, 32 hexadecimal characters |
+| `QR_CONDITIONING_DISCARD_BITS` | `qr_conditioning_discard_bits` | `80` | `aes128`: bits discarded from each 128-bit output block, one of 64, 72, ..., 120 (at least half) |
 | `QR_UNIFORM_CLAMP_EPSILON` | `qr_uniform_clamp_epsilon` | `1e-10` | Clamp u to avoid degenerate CDF |
 | `QR_TEMPERATURE_STRATEGY` | `qr_temperature_strategy` | `fixed` | Strategy: `fixed`, `edt`, `edt_paper`, `hvh_drift`, `coherence_gate`, `tt_exchange`, `evdt_tt`, `gdt`, `dynatemp`, `belltemp`, `mix_temperatures`, `ring_buffer_ar` |
 | `QR_COHERENCE_THRESHOLD` | `qr_coherence_threshold` | `3.5` | Minimum `coherence_z` for the gate to open |

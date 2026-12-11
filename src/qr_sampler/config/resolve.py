@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from qr_sampler.config.conditioning import RETIRED_KEYS, RETIRED_MODE, RETIREMENT_MESSAGE
 from qr_sampler.config.log_args import LOG_ARG_KEYS, TokenLogArgError, parse_log_args
 from qr_sampler.config.model import ALL_FIELDS, PER_REQUEST_FIELDS, QRSamplerConfig
 from qr_sampler.config.presets import expand_extra_args, resolve_preset
@@ -33,6 +34,19 @@ def _strip_prefix(key: str) -> str:
     if key.startswith("qr_"):
         return key[3:]
     return key
+
+
+def _refuse_retired(extra_args: dict[str, Any]) -> None:
+    """Refuse the retired ``hash_truncate`` conditioning, by key or by value.
+
+    Checked before anything else so the caller is told what replaced it,
+    never "unknown field". Such a request is never served raw or AES
+    bytes in its place.
+    """
+    if any(key in RETIRED_KEYS for key in extra_args) or (
+        extra_args.get("qr_conditioning_mode") == RETIRED_MODE
+    ):
+        raise ConfigValidationError(RETIREMENT_MESSAGE)
 
 
 def validate_extra_args(extra_args: dict[str, Any]) -> None:
@@ -54,8 +68,11 @@ def validate_extra_args(extra_args: dict[str, Any]) -> None:
 
     Raises:
         ConfigValidationError: If any qr_* key is unknown or non-overridable,
-            or if ``qr_preset`` names an unknown preset.
+            if ``qr_preset`` names an unknown preset, or if the request names
+            the retired ``hash_truncate`` conditioning (its mode or one of its
+            keys) — refused with the message that names the replacement.
     """
+    _refuse_retired(extra_args)
     for key in extra_args:
         if not key.startswith("qr_"):
             continue

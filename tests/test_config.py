@@ -44,7 +44,7 @@ class TestDefaults:
 
     def test_amplification_defaults(self, default_config: QRSamplerConfig) -> None:
         assert default_config.signal_amplifier_type == "zscore_mean"
-        assert default_config.sample_count == 10000  # iter-48 default
+        assert default_config.sample_count == 4800  # the standard draw: 800 AES blocks
         assert default_config.population_mean == 127.5
         assert default_config.population_std == pytest.approx(73.61215932167728)
         assert default_config.uniform_clamp_epsilon == 1e-10
@@ -226,9 +226,9 @@ class TestResolveConfig:
     def test_all_per_request_fields_overridable(self, default_config: QRSamplerConfig) -> None:
         """Every field in PER_REQUEST_FIELDS should be overridable."""
         for field_name in PER_REQUEST_FIELDS:
-            if field_name == "conditioning_mode":
-                # A validated choice, and its non-default value needs a gRPC
-                # source: covered by tests/test_conditioning.py instead.
+            if field_name in ("conditioning_mode", "conditioning_key", "conditioning_discard_bits"):
+                # Validated choices; a non-default mode needs a gRPC source:
+                # covered by tests/test_conditioning.py instead.
                 continue
             key = f"qr_{field_name}"
             # Use a value that's different from default
@@ -442,9 +442,8 @@ class TestFieldSets:
                 "uniform_clamp_epsilon",
                 "zscore_calibration_samples",
                 "conditioning_mode",
-                "conditioning_hash",
-                "conditioning_in_bytes",
-                "conditioning_keep_bytes",
+                "conditioning_key",
+                "conditioning_discard_bits",
                 "temperature_strategy",
                 "fixed_temperature",
                 "edt_base_temp",

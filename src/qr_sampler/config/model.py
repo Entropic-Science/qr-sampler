@@ -22,7 +22,11 @@ from typing import Any
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from qr_sampler.config.conditioning import conditioning_problem
+from qr_sampler.config.conditioning import (
+    DEFAULT_DISCARD_BITS,
+    DEFAULT_KEY,
+    conditioning_problem,
+)
 from qr_sampler.exceptions import ConfigValidationError
 
 #: Marker for per-request-overridable fields (see module docstring).
@@ -392,7 +396,10 @@ class QRSamplerConfig(BaseSettings):
         # amplified signals while halving the per-token gRPC payload
         # (and the colocation-bound backbone RTT cost — see
         # ``qrng_colocation_constraint`` auto-memory).
-        default=10000,
+        # 2026-12: 10000 → 4800, the standard draw of the stack: 800 AES
+        # blocks per token (12,800 raw bytes at the default 80 bits
+        # discarded). Every client still states the size per request.
+        default=4800,
         description="Number of entropy bytes to fetch per token",
         json_schema_extra=_PER_REQUEST,
     )
@@ -442,34 +449,28 @@ class QRSamplerConfig(BaseSettings):
         default="raw",
         description=(
             "Entropy conditioning: 'raw' serves the device's measured bytes "
-            "untouched; 'hash_truncate' has the entropy server hash its raw "
-            "read block by block and serve only the head of each digest, so "
-            "the served bytes are uniform whatever the device's own byte "
-            "distribution is. Needs a gRPC entropy source and a byte-path "
-            "amplifier (not 'server')."
+            "untouched; 'aes128' has the entropy server encrypt its raw read "
+            "with AES-128, one 16-byte block at a time under one public key, "
+            "and serve only the head of each output block (the ANU QRNG "
+            "service's conditioning). Needs a gRPC entropy source and a "
+            "byte-path amplifier (not 'server')."
         ),
         json_schema_extra=_PER_REQUEST,
     )
-    conditioning_hash: str = Field(
-        default="sha256",
-        description="hash_truncate: hash function (sha256, sha512, sha3_256, blake2b)",
-        json_schema_extra=_PER_REQUEST,
-    )
-    conditioning_in_bytes: int = Field(
-        default=128,
-        ge=1,
+    conditioning_key: str = Field(
+        default=DEFAULT_KEY,
         description=(
-            "hash_truncate: raw bytes hashed per digest. Must be at least "
-            "2 * conditioning_keep_bytes."
+            "aes128: the public AES-128 key, 32 hexadecimal characters "
+            "(default all zeros). Not a secret: echoed and recorded."
         ),
         json_schema_extra=_PER_REQUEST,
     )
-    conditioning_keep_bytes: int = Field(
-        default=16,
-        ge=1,
+    conditioning_discard_bits: int = Field(
+        default=DEFAULT_DISCARD_BITS,
         description=(
-            "hash_truncate: leading bytes of each digest that are served. At "
-            "most half the digest: the rest is always discarded."
+            "aes128: bits discarded from each 128-bit output block, a whole "
+            "number of bytes between 64 and 120 (default 80: 6 bytes served "
+            "per block)."
         ),
         json_schema_extra=_PER_REQUEST,
     )
@@ -1043,9 +1044,8 @@ class QRSamplerConfig(BaseSettings):
         """
         problem = conditioning_problem(
             self.conditioning_mode,
-            self.conditioning_hash,
-            self.conditioning_in_bytes,
-            self.conditioning_keep_bytes,
+            self.conditioning_key,
+            self.conditioning_discard_bits,
         )
         if problem is not None:
             raise ConfigValidationError(problem)
@@ -1053,19 +1053,19 @@ class QRSamplerConfig(BaseSettings):
             return self
         if self.signal_amplifier_type == "server":
             raise ConfigValidationError(
-                "conditioning_mode='hash_truncate' applies to the byte path; "
+                "conditioning_mode='aes128' applies to the byte path; "
                 "signal_amplifier_type='server' draws integrate raw blocks on the "
                 "entropy server. Use a byte-path amplifier (e.g. 'zscore_mean')."
             )
         if self.zscore_calibration_samples > 0:
             raise ConfigValidationError(
-                "conditioning_mode='hash_truncate' serves uniform bytes, which need "
+                "conditioning_mode='aes128' serves uniform bytes, which need "
                 "no baseline calibration (and calibration reads raw blocks); set "
                 "zscore_calibration_samples=0."
             )
         if self.entropy_source_type in CONDITIONING_UNSUPPORTED_SOURCES:
             raise ConfigValidationError(
-                f"conditioning_mode='hash_truncate' is applied by a gRPC entropy "
+                f"conditioning_mode='aes128' is applied by a gRPC entropy "
                 f"server; entropy_source_type={self.entropy_source_type!r} cannot "
                 "apply it."
             )
