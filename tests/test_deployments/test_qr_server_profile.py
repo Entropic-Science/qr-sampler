@@ -6,8 +6,8 @@ shared Qbert0G daemon (spec §4.1, AC-1). These are deployment artifacts, not
 importable code, so nothing else in the suite touches them — this test asserts
 the profile exists, the systemd units are structurally sane, the load-bearing
 serialization flag is present (``--max-num-seqs 1``, spec §3.2 / AC-7), and the
-shared entropy config pins the single-draw-card + coherence-reference layout
-(spec §4.2).
+shared entropy config pins the two-card pool (one card per reply, no
+failover).
 
 ``systemd-analyze verify`` is not available on the dev box (Windows), so the
 ``.service`` check is a structural parse rather than a real systemd lint.
@@ -104,7 +104,7 @@ class TestSystemdUnitsParse:
 
 
 class TestSharedEntropyConfig:
-    """The shared config pins the single-draw-card + coherence-reference layout."""
+    """The shared config pins the two-card pool: one card per reply, no failover."""
 
     def _config(self) -> dict:
         raw = (_PROFILE / "qbert0g.config.yaml.example").read_text(encoding="utf-8")
@@ -112,29 +112,24 @@ class TestSharedEntropyConfig:
         assert isinstance(loaded, dict)
         return loaded
 
-    def test_only_dragonfly0_is_drawable(self) -> None:
+    def test_both_cards_are_drawable_through_the_pool(self) -> None:
+        # Spec 6.2: both cards serve replies, one card per reply, chosen by
+        # the pool's affinity; the engine's key is bound to the pool.
         cfg = self._config()
-        assert cfg["integration"]["sources"] == ["dragonfly-0"], (
-            "dragonfly-1 must never be a drawable source"
-        )
+        assert cfg["integration"]["sources"] == ["dragonfly-0", "dragonfly-1"]
+        pools = {pool["id"]: pool for pool in cfg["pools"]}
+        assert pools["dragonfly"]["devices"] == ["dragonfly-0", "dragonfly-1"]
 
-    def test_dragonfly1_is_coherence_reference_only(self) -> None:
+    def test_coherence_pair_is_both_cards(self) -> None:
         cfg = self._config()
-        pair = cfg["coherence"]["pair"]
-        assert "dragonfly-1" in pair
-        assert "dragonfly-1" not in cfg["integration"]["sources"]
+        assert cfg["coherence"]["pair"] == ["dragonfly-0", "dragonfly-1"]
 
     def test_draw_failover_disabled(self) -> None:
-        # Single drawable card: daemon-side device failover must be OFF so a
-        # busy dragonfly-0 makes a draw WAIT for the card rather than
-        # mis-routing it to the coherence-only dragonfly-1 (which has no draw
-        # fingerprint → the FAILED_PRECONDITION storm / silent PRNG degrade
-        # that slowed the box to a crawl, 2026-07). Pairs with the env-driven
-        # --max-num-seqs relaxation in qr-sampler-vllm.service.
+        # A reply never changes card: a card that fails mid-reply makes the
+        # rest of that reply UNAVAILABLE (a labelled fallback in the engine),
+        # and a pool never fails over to the other card.
         cfg = self._config()
-        assert cfg["server"]["failover_enabled"] is False, (
-            "draws must never fail over to the coherence-only card"
-        )
+        assert cfg["server"]["failover_enabled"] is False, "a reply must never move to another card"
 
     def test_freshness_and_non_reuse_pins(self) -> None:
         cfg = self._config()
@@ -172,7 +167,10 @@ class TestSharedConfigMirrorsQbert0G:
         )
         if not sibling.is_file():
             return
+        # Compared with LF line ends: a Windows checkout with core.autocrlf
+        # gives either copy CRLF while the committed blobs are both LF.
         here = (_PROFILE / "qbert0g.config.yaml.example").read_bytes()
-        assert here == sibling.read_bytes(), (
+        there = sibling.read_bytes()
+        assert here.replace(b"\r\n", b"\n") == there.replace(b"\r\n", b"\n"), (
             "qr-server qbert0g config drifted from the Qbert0G canonical copy"
         )

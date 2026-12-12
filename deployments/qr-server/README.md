@@ -179,18 +179,19 @@ solely by the background coherence monitor.
 
 `qr-sampler-vllm.service` sizes vLLM's running batch from `$SHARED_MAX_NUM_SEQS`
 (profile `.env`, **default 4** for quantum serving). Concurrency here is bounded
-by the *entropy*, not the GPUs: every generated token draws once from the single
-quantum draw card (`dragonfly-0`), so a handful of concurrent sequences is the
-sweet spot — they overlap prefill/compute while their per-token device reads
-serialize on the card's lock.
+by the *entropy*, not the GPUs: every generated token draws once from a
+quantum card of the `dragonfly` pool (`dragonfly-0`, `dragonfly-1`; one card per
+reply), so a handful of concurrent sequences is the sweet spot — they overlap
+prefill/compute while their per-token device reads serialize on their card's
+lock.
 
 - **Correctness at >1:** the per-draw freshness flush is preserved and
   independent draws never corrupt across sequences (on top of the device-level
   guarantee above). Daemon-side draw failover is **disabled**
-  (`server.failover_enabled=false`), so a momentarily busy `dragonfly-0` makes a
-  draw *wait* for the card rather than mis-route to the coherence-only
-  `dragonfly-1` (which has no draw fingerprint). This is why >1 became safe — a
-  hard-pinned `1` was previously used to sidestep that mis-routing.
+  (`server.failover_enabled=false`), so a momentarily busy card makes a draw
+  *wait* for it: a reply never moves to the other card, and a card that fails
+  mid-reply makes the rest of that reply a labelled fallback. This is why >1 is
+  safe — a hard-pinned `1` was previously used to sidestep mis-routing.
 - **Fairness:** qthought's always-on loop awaits each of its own turns before
   issuing the next, so an owui or external request waits at most a few in-flight
   sequences before it runs. Neither side locks the other out.

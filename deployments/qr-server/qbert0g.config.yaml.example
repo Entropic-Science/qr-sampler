@@ -2,8 +2,10 @@
 # of both Dragonfly cards).
 #
 # This is the box-level "self-containment" entropy config: ONE qbert0g
-# daemon owns dragonfly-0 (the sole DRAW card) and dragonfly-1 (COHERENCE
-# reference only). Every client — the shared qr-sampler vLLM, qthought's
+# daemon owns both cards. They serve draws as one pool, "dragonfly": each
+# reply is served by ONE card from its first token to its last, and a reply
+# that starts while another is being served may get the other card (spec 6).
+# The coherence monitor keeps reading both. Every client — the shared qr-sampler vLLM, qthought's
 # broker, owui, any future external caller — draws through this one daemon
 # on /run/qbert0g/qbert0g.sock, so the per-read device lock (devices.py) is a single
 # serialization point: no measured byte is ever served twice, under any
@@ -25,7 +27,7 @@ server:
   unix_socket: "/run/qbert0g/qbert0g.sock"
   request_timeout: 5.0
   max_message_size: 16777216   # 16 MB
-  failover_enabled: false       # ONE draw card — there is nothing to fail over to
+  failover_enabled: false       # a reply never changes card; a pool never fails over
 
 # ── Database (API keys + usage tracking) ─────────────────────────────────────
 database:
@@ -33,18 +35,21 @@ database:
 
 # ── API-key auth ─────────────────────────────────────────────────────────────
 # Bootstrap admin key (device "*"), created on first startup. Provision the
-# three per-client keys with `qbert0g keys`, ALL bound to dragonfly-0:
-#   qbert0g keys create --name qr-sampler --device dragonfly-0 --max-bytes 2097152
+# per-client keys with `qbert0g keys`. The engine's key binds to the POOL, so
+# replies are spread over both cards; qthought and the pool recorder stay on
+# one card by binding to it:
+#   qbert0g keys create --name qr-sampler --device dragonfly --max-bytes 2097152
 #   qbert0g keys create --name qthought   --device dragonfly-0
 #   # (future) external caller:
-#   qbert0g keys create --name external   --device dragonfly-0 --max-bytes 2097152
+#   qbert0g keys create --name external   --device dragonfly --max-bytes 2097152
+# An existing engine key moves to the pool with
+#   qbert0g keys update --id <key id> --device dragonfly
 # PRNG-vs-QRNG study lanes (qr-llm-research): two more keys, each bound to a
 # seeded control source below — the shared vLLM's named entropy-source
 # instances (QR_ENTROPY_SOURCE_INSTANCES in qr-server.env) carry one each:
 #   qbert0g keys create --name qr-sampler-prng-uniform --device prng_uniform
 #   qbert0g keys create --name qr-sampler-prng-markov  --device prng_markov
 #   qbert0g keys create --name qr-sampler-prng-resample --device prng_resample
-# No key binds draws to dragonfly-1 — it is the coherence reference only.
 auth:
   api_key: "sample-only-your-secure-bootstrap-key"
   header: "api-key"
@@ -59,6 +64,9 @@ auth:
 # explicit requests. rate_limit_per_minute must be high: the default
 # 200 exhausts instantly under the always-on qthought loop + owui traffic
 # and would flip callers to labelled fallback.
+# The service default of 16,384 bytes per request would already hold the
+# 12,800 raw bytes of a standard conditioned draw (4,800 bytes served under
+# aes128 at 80 bits discarded); the 2 MiB here is for PurityService blocks.
 limits:
   max_bytes_per_request: 2097152     # 2 MiB — headroom above the 100 KiB block
   max_bytes_per_day: 107374182400    # 100 GiB
@@ -107,9 +115,9 @@ freshness:
 # ── Devices ──────────────────────────────────────────────────────────────────
 # Both Crypta Labs Dragonfly PCIe cards, driven via the dfqrng chardev
 # (/dev/qrngDF*). Each carries a fitted fingerprint (scripts/fit_fingerprint.py).
-# dragonfly-0 is the sole DRAW card (see integration.sources); dragonfly-1 is
-# read ONLY by the background coherence monitor (see coherence.pair). Qbert0G
-# must be the ONLY process reading these nodes (error_bits is clear-on-read).
+# Both serve draws (see pools and integration.sources), and both are read by
+# the background coherence monitor (see coherence.pair). Qbert0G must be the
+# ONLY process reading these nodes (error_bits is clear-on-read).
 devices:
   - id: "dragonfly-0"
     type: "chardev"
@@ -125,12 +133,12 @@ devices:
 # ── PRNG control sources (matched study controls — loudly NOT quantum) ──────
 # Seeded pseudorandom sources for PRNG-vs-QRNG experiment arms
 # (qr-llm-research). `seed` is REQUIRED (128-bit hex: 0x + 32 digits; no
-# silent time-seeding) so any served block is regenerable offline from
-# (id, seed, stream_offset_bytes). API keys bind to control ids exactly like
+# silent time-seeding). Draws are keyed (request seed, or this seed + reply
+# id, or a per-request nonce) at the token's position, so any served block
+# is regenerable offline from its provenance record. API keys bind to control ids exactly like
 # device ids (see auth above); byte-path draws through these keys produce
-# `kind: "prng"` provenance records — never laundered as quantum. Neither
-# control fronts a card and neither appears in integration.sources, so
-# dragonfly-0 stays the sole drawable device.
+# `kind: "prng"` provenance records — never laundered as quantum. No control
+# fronts a live card and none appears in integration.sources.
 controls:
   # Canonical uniform stream: numpy PCG64 raw 64-bit outputs, little-endian.
   - id: "prng_uniform"
@@ -162,9 +170,28 @@ controls:
     pool: "/var/lib/qbert0g/pools/dragonfly-0_pool_v1.bin"
     seed: "0x13198a2e03707344a4093822299f31d0"
 
+# ── Pools: one card per reply ────────────────────────────────────────────────
+# A pool id lives in the one id namespace of devices, controls and profiles;
+# API keys bind to it as to a device. A reply (the request's reply_id) is
+# bound to one card until end_of_reply or affinity_ttl_s after its last draw.
+# A new reply gets the online card with the fewest active replies (drew within
+# active_window_s); a tie goes to the earlier card, so with one reply at a
+# time it is always dragonfly-0. A request without a reply id gets
+# dragonfly-0. A request may pin a card of the pool (EntropyRequest.device).
+# A pool never fails over: a card that fails mid-reply is UNAVAILABLE for the
+# rest of that reply (the engine falls back with a label), and new replies
+# are not given a card in ERROR. Provenance names the card, the pool and how
+# the card was chosen (affinity: new | bound | pinned).
+pools:
+  - id: "dragonfly"
+    devices: ["dragonfly-0", "dragonfly-1"]   # order is preference
+    active_window_s: 5.0
+    affinity_ttl_s: 21600                     # 6 h: a frozen reply returns to its card
+
 # ── QPI: server-side integration, coherence, purity ─────────────────────────
-# One whole-block integrated draw (u) per PurityService request. ONLY
-# dragonfly-0 is drawable — dragonfly-1 never appears here.
+# One whole-block integrated draw (u) per PurityService request. Both cards
+# are drawable; each draw is referenced to the fingerprint of the card that
+# served it.
 integration:
   # Default block for draws that DEFER (DrawRequest.block_bytes = 0),
   # matching the 100 KiB the qr-sampler / qthought presets request
@@ -174,10 +201,35 @@ integration:
   block_bytes: 102400         # 100 KiB per draw
   default_integrator: bit_z   # bit_z | byte_z
   secondaries: []
-  sources: ["dragonfly-0"]    # the SOLE draw card — dragonfly-1 is NOT drawable
+  sources: ["dragonfly-0", "dragonfly-1"]
 
-# Background block-correlation monitor between the two cards. dragonfly-1
-# appears ONLY here: it is read by the CoherenceMonitor, never served.
+# The raw instrument (spec 5.4): a baseline window per tracked source, so a
+# raw request may ask `reference: frozen` or `sliding` instead of the ideal
+# byte. Every raw read of a tracked source feeds its window (byte-path draws
+# of any mode, PurityService draws, the coherence monitor's reads); nothing is
+# read for the window's sake. W and the age bound are server settings, never
+# chosen per request. Every id in `sources` needs a VERSION 2 fingerprint
+# (byte_acf, byte_neff_factor, draw_sd, block_min_entropy_bits, device_mode),
+# or the server does not start. Empty until the cards are characterised
+# (docs/INSTRUMENT.md section 6: scripts/record_dump.py for a day, then
+# scripts/characterise.py, then scripts/instrument_check.py); then point each
+# card's `fingerprint:` at its version 2 file, set W and the age bound from
+# the report's recommended window, and
+#   sources: ["dragonfly-0", "dragonfly-1"]
+# The coherence monitor reads each card once a second; a W above
+# window_max_age_s reads per card needs other traffic to ever fill.
+#   A frozen baseline sees a sustained push, and it also reads the card's
+#   drift as a push. A sliding baseline removes drift, and with it any push
+#   that lasts longer than the window.
+reference:
+  window_draws: 4096          # W
+  window_max_age_s: 3600
+  sources: []
+
+# Background block-correlation monitor between the two cards. It queues on
+# each card's lock in rank 0 (with interactive draws, ahead of research
+# draws) and runs once per refresh_s, so draws cannot starve it and it delays
+# a draw by at most one evaluation. Its reads feed both cards' windows.
 coherence:
   enabled: true
   pair: ["dragonfly-0", "dragonfly-1"]

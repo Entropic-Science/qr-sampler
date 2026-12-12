@@ -49,13 +49,13 @@ StateDirectory=qr-sampler
 #
 # --max-num-seqs is env-driven via ${SHARED_MAX_NUM_SEQS} (set in the profile
 # .env; default 4). For QUANTUM serving keep it SMALL: every generated token
-# draws once from the SINGLE quantum draw card (dragonfly-0) over the co-located
-# qbert0g daemon, so useful concurrency is bounded by that one card. A few
+# draws once from a quantum card of the dragonfly pool (one card per reply) over
+# the co-located qbert0g daemon, so useful concurrency is bounded by the cards. A few
 # concurrent sequences (4) overlap prefill/compute while their per-token device
 # reads still serialize on the card's lock — the per-draw freshness flush is
 # preserved and independent draws never corrupt across sequences (on top of the
 # device-level guarantee). Since draw failover is disabled at the daemon
-# (server.failover_enabled=false — dragonfly-1 is coherence-only), a momentarily
+# (server.failover_enabled=false — a reply never changes card), a momentarily
 # busy card makes a draw WAIT for the card, never mis-route; so >1 is safe.
 #
 # The large setting (e.g. 16) is the PRNG-research "bypass" value: when this
