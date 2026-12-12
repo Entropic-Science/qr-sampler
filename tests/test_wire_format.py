@@ -119,8 +119,8 @@ class TestEntropyRequestWireFormat:
 
     def test_from_string_skips_unknown_fields(self) -> None:
         """Unknown fields should be silently skipped."""
-        # Valid EntropyRequest(bytes_needed=100) + an unknown field 5 varint=99
-        wire = b"\x08\x64" + b"\x28\x63"
+        # Valid EntropyRequest(bytes_needed=100) + an unknown field 99 varint=99
+        wire = b"\x08\x64" + b"\x98\x06\x63"
         decoded = EntropyRequest.FromString(wire)
         assert decoded.bytes_needed == 100
         assert decoded.sequence_id == 0
@@ -741,3 +741,152 @@ class TestPurityGrpcStubs:
             servicer.GetDraw(DrawRequest(), MagicMock())
         with pytest.raises(NotImplementedError):
             servicer.StreamDraws(iter(()), MagicMock())
+
+
+# ---------------------------------------------------------------------------
+# The draw context (spec 2.3): byte-for-byte against protoc
+# ---------------------------------------------------------------------------
+
+#: ``SerializeToString()`` of messages built with the classes ``grpc_tools``
+#: (protoc, protobuf 6.33.6) generated from ``entropy_service.proto`` as
+#: committed. Generated once; the stubs must match them byte for byte.
+_PROTOC_BYTES: dict[str, str] = {
+    "request_full": (
+        "08806410f1ffffffffffffff7f1a2370726e675f612f73656c665f7265666572656e7469616c"
+        "5f70726f62652f7030312f30201128cb89ec8ff72330013a0872657365617263684207736c69"
+        "64696e674a0b647261676f6e666c792d31"
+    ),
+    "request_max_seed": "08c02520ffffffff0f28ffffffffffffffffff013001",
+    "request_end_of_reply": "10631a03722d315001",
+    "request_negative": "08ffffffffffffffffff0110fbffffffffffffffff01",
+    "response_full": (
+        "0a10000102030405060708090a0b0c0d0e0f102a1895eab897c3e484c018220b647261676f6e"
+        "666c792d3028023204736565643a0666726f7a656e41d7a3703d0ae75f40490000000000e05f"
+        "4051462575029a08f13f59c442ad69de71ba3f6100000000000002c068017240616261626162"
+        "6162616261626162616261626162616261626162616261626162616261626162616261626162"
+        "61626162616261626162616261626162616261627880208001ff1f8801838080808020"
+    ),
+    "response_end_of_reply": "10632802",
+}
+
+_PROTOC_MESSAGES: dict[str, EntropyRequest | EntropyResponse] = {
+    "request_full": EntropyRequest(
+        bytes_needed=12800,
+        sequence_id=0x7FFFFFFFFFFFFFF1,
+        reply_id="prng_a/self_referential_probe/p01/0",
+        token_index=17,
+        seed=1234567890123,
+        has_seed=True,
+        request_class="research",
+        reference="sliding",
+        device="dragonfly-1",
+        end_of_reply=False,
+    ),
+    "request_max_seed": EntropyRequest(
+        bytes_needed=4800, seed=2**64 - 1, has_seed=True, token_index=2**32 - 1
+    ),
+    "request_end_of_reply": EntropyRequest(sequence_id=99, reply_id="r-1", end_of_reply=True),
+    "request_negative": EntropyRequest(bytes_needed=-1, sequence_id=-5),
+    "response_full": EntropyResponse(
+        data=bytes(range(16)),
+        sequence_id=42,
+        generation_timestamp_ns=1765432100123456789,
+        device_id="dragonfly-0",
+        api_level=2,
+        keying="seed",
+        ref_applied="frozen",
+        ref_stat=127.61,
+        ref_mean=127.5,
+        ref_se=1.0646,
+        z_frozen=0.1033,
+        z_sliding=-2.25,
+        has_sliding=True,
+        ref_fingerprint_sha256="ab" * 32,
+        ref_window_draws=4096,
+        ref_window_fill=4095,
+        ref_window_bytes=2**40 + 3,
+    ),
+    "response_end_of_reply": EntropyResponse(sequence_id=99, api_level=2),
+}
+
+
+class TestDrawContextAgainstProtoc:
+    """Request fields 3-10 and response fields 5-17 encode and decode exactly
+    as protoc-generated code does."""
+
+    @pytest.mark.parametrize("name", sorted(_PROTOC_BYTES))
+    def test_encodes_byte_for_byte(self, name: str) -> None:
+        assert _PROTOC_MESSAGES[name].SerializeToString().hex() == _PROTOC_BYTES[name]
+
+    @pytest.mark.parametrize("name", sorted(_PROTOC_BYTES))
+    def test_decodes_protoc_bytes(self, name: str) -> None:
+        message = _PROTOC_MESSAGES[name]
+        decoded = type(message).FromString(bytes.fromhex(_PROTOC_BYTES[name]))
+        assert decoded == message
+
+    def test_field_numbers_follow_the_proto_file(self) -> None:
+        """The stubs' field tables name exactly the proto's fields and numbers."""
+        import re
+
+        proto = (
+            Path(__file__).resolve().parent.parent
+            / "src"
+            / "qr_sampler"
+            / "proto"
+            / "entropy_service.proto"
+        ).read_text(encoding="utf-8")
+        for message in (EntropyRequest, EntropyResponse):
+            block = proto[proto.index(f"message {message.__name__} {{") :]
+            block = block[: block.index("}")]
+            declared = {
+                name: int(number)
+                for name, number in re.findall(r"^\s*\w+\s+(\w+)\s*=\s*(\d+);", block, re.M)
+            }
+            table = {name: number for name, number, _kind in message._SPEC}
+            assert table == declared
+
+    def test_old_peer_bytes_still_decode(self) -> None:
+        """A two-field request and a four-field response (older peers) decode
+        with every new field at its default."""
+        req = EntropyRequest.FromString(b"\x08\x64\x10\x2a")
+        assert (req.bytes_needed, req.sequence_id) == (100, 42)
+        assert req.reply_id == "" and not req.has_seed and not req.end_of_reply
+        resp = EntropyResponse.FromString(b"\x0a\x02\xaa\xbb\x22\x03dev")
+        assert resp.data == b"\xaa\xbb" and resp.device_id == "dev"
+        assert resp.api_level == 0 and resp.keying == "" and resp.ref_applied == ""
+
+    def test_encode_request_with_context(self) -> None:
+        from qr_sampler.entropy.base import DrawContext
+
+        ctx = DrawContext(
+            reply_id="prng_a/self_referential_probe/p01/0",
+            token_index=17,
+            seed=1234567890123,
+            request_class="research",
+            reference="sliding",
+            device="dragonfly-1",
+        )
+        wire = encode_request(12800, 0x7FFFFFFFFFFFFFF1, ctx)
+        assert wire.hex() == _PROTOC_BYTES["request_full"]
+
+    def test_encode_end_of_reply(self) -> None:
+        from qr_sampler.entropy.base import DrawContext
+        from qr_sampler.entropy.qgrpc.transport import encode_end_of_reply
+
+        wire = encode_end_of_reply(DrawContext(reply_id="r-1"), 99)
+        assert wire.hex() == _PROTOC_BYTES["request_end_of_reply"]
+
+    def test_byte_meta_of_a_full_response(self) -> None:
+        from qr_sampler.entropy.qgrpc.transport import byte_meta_of
+
+        msg = EntropyResponse.FromString(bytes.fromhex(_PROTOC_BYTES["response_full"]))
+        meta = byte_meta_of(msg)
+        assert meta.device_id == "dragonfly-0"
+        assert meta.keying == "seed"
+        assert meta.api_level == 2
+        assert meta.ref_applied == "frozen"
+        assert meta.ref_mean == 127.5 and meta.ref_se == 1.0646
+        assert meta.z_frozen == 0.1033 and meta.z_sliding == -2.25 and meta.has_sliding
+        assert meta.ref_window_draws == 4096 and meta.ref_window_fill == 4095
+        assert meta.ref_window_bytes == 2**40 + 3
+        assert meta.generation_timestamp_ns == 1765432100123456789

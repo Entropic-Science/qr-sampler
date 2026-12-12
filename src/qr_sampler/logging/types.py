@@ -25,12 +25,21 @@ class TokenSamplingRecord:
             server-draw path).
         u_value: Uniform value from amplification, in (0, 1).
         temperature_strategy: Name of the temperature strategy used.
-        shannon_entropy: Shannon entropy of the logit distribution (nats).
+        shannon_entropy: Shannon entropy (nats) of the model's distribution
+            as the temperature strategy saw it, before the sampler acts: no
+            temperature, no truncation. It describes the model.
         temperature_used: Final temperature applied.
         token_id: Vocabulary index of the selected token.
         token_rank: Rank of selected token (0 = most probable).
         token_prob: Probability of the selected token.
         num_candidates: Number of tokens surviving filtering.
+        choice_entropy: Effective choice entropy ``-sum q ln q`` (nats) of the
+            final distribution the draw selected from, after temperature,
+            min-p, top-k, top-p and renormalisation; ``exp`` of it is the
+            effective number of choices. 0.0 with one candidate (and on the
+            greedy path). It describes what the draw could move, unlike
+            ``shannon_entropy``, and it does not depend on ``u`` or on which
+            source served the bytes, so a fallback token carries it too.
         config_hash: 16-char SHA-256 prefix of the active config.
         varentropy: Varentropy ``VH`` of the logit distribution (HVH-Drift only).
         min_p_used: Effective per-token min-p threshold applied by the selector.
@@ -69,6 +78,22 @@ class TokenSamplingRecord:
             temperature boost this token (coherence_gate strategy only).
         gate_boost: The EMA-smoothed temperature boost applied pre-inner
             strategy (coherence_gate strategy only).
+        sample_count: Bytes the amplifier read for this token.
+        entropy_device: The card or control that served the bytes, as the
+            entropy server reported it.
+        keying: How a server control keyed the block (``seed``, ``reply``,
+            ``nonce``).
+        ref_kind: The raw reference the request asked for (``ideal``,
+            ``frozen``, ``sliding``).
+        ref_applied: The reference that drove this token's ``u``
+            (``sliding`` asked and ``frozen`` applied is the cold start).
+        ref_mean: The mean ``z`` was computed with.
+        ref_se: The standard error ``z`` was computed with.
+        z_frozen: The server's ``z`` against the card's frozen baseline.
+        z_sliding: The server's ``z`` against its sliding window.
+        ref_fingerprint: SHA-256 of the fingerprint behind ``z_frozen``.
+        ref_window: The server's window length W.
+        ref_fill: Draws in the window for this draw.
     """
 
     # Timing
@@ -98,6 +123,11 @@ class TokenSamplingRecord:
 
     # Config snapshot
     config_hash: str
+
+    # Effective choice entropy of the distribution the draw selected from
+    # (nats). The pipeline always sets it; ``None`` only on a record built
+    # elsewhere that never saw a selection.
+    choice_entropy: float | None = field(default=None)
 
     # Optional HVH-Drift / preset diagnostics. ``None`` for non-HVH strategies
     # so existing call sites and downstream consumers stay backward-compatible.
@@ -150,7 +180,37 @@ class TokenSamplingRecord:
     top_entries: tuple[tuple[int, float], ...] | None = field(default=None)
 
     # Canonical string of the conditioning the entropy server applied to
-    # this token's bytes (e.g. ``hash_truncate;sha256;128;16``). ``None``
+    # this token's bytes (e.g. ``aes128;00000000000000000000000000000000;80``). ``None``
     # for raw bytes, for the server-draw path, and for a token the local
     # fallback source served.
     conditioning: str | None = field(default=None)
+
+    # Bytes the amplifier read for this token (the draw size). ``None`` on
+    # the server-draw path, where no bytes reach the engine.
+    sample_count: int | None = field(default=None)
+    # What the entropy server reported with the bytes (spec 6.3, 8.4):
+    # ``entropy_device`` is the card or control that served (its
+    # ``device_id``), ``keying`` how a control keyed the block (``seed``,
+    # ``reply`` or ``nonce``). ``None`` when the server reported none, and
+    # always for a token the local fallback source served.
+    entropy_device: str | None = field(default=None)
+    keying: str | None = field(default=None)
+
+    # The raw reference (spec 5.6, R34). ``ref_kind`` is what was asked,
+    # ``ref_applied`` what drove ``u``; ``ref_mean`` / ``ref_se`` are the
+    # numbers ``u = Phi((sample_mean - ref_mean) / ref_se)`` was computed
+    # with, so ``u`` can be recomputed from the record. ``z_frozen``,
+    # ``z_sliding``, ``ref_fingerprint``, ``ref_window`` and ``ref_fill`` are
+    # what the entropy server reported for a raw read of a source it tracks,
+    # whichever reference was asked (``None`` where it sent none;
+    # ``z_sliding`` also while its window is empty). A token served by the
+    # local fallback source, or on the server-draw path, carries none of them.
+    ref_kind: str | None = field(default=None)
+    ref_applied: str | None = field(default=None)
+    ref_mean: float | None = field(default=None)
+    ref_se: float | None = field(default=None)
+    z_frozen: float | None = field(default=None)
+    z_sliding: float | None = field(default=None)
+    ref_fingerprint: str | None = field(default=None)
+    ref_window: int | None = field(default=None)
+    ref_fill: int | None = field(default=None)

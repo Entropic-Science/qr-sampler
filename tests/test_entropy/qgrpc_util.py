@@ -165,3 +165,91 @@ class FakeRpcError(Exception):
 
     def code(self) -> FakeStatusCode:
         return self._code
+
+
+class FakeEntropyServer:
+    """A Qbert0G-shaped ``EntropyService`` in-process: decodes every request.
+
+    ``requests`` keeps each decoded :class:`EntropyRequest`, so a test can
+    see the draw context that reached the wire. By default it answers as a
+    server at ``api_level`` with a card (``device_id``), honours a card pin,
+    and, as a server control, keys a seeded request with the keyed generator
+    of spec 2.6 (``keying == "seed"``). Each behaviour can be turned off to
+    play an older or a misbehaving server.
+    """
+
+    def __init__(
+        self,
+        *,
+        device_id: str = "dragonfly-0",
+        api_level: int = 2,
+        honour_seed: bool = True,
+        honour_pin: bool = True,
+        keying_override: str | None = None,
+    ) -> None:
+        self.device_id = device_id
+        self.api_level = api_level
+        self.honour_seed = honour_seed
+        self.honour_pin = honour_pin
+        self.keying_override = keying_override
+        self.requests: list[Any] = []
+
+    def answer(self, request_bytes: bytes) -> bytes:
+        import numpy as np
+
+        from qr_sampler.proto.entropy_service_pb2 import EntropyRequest, EntropyResponse
+
+        req = EntropyRequest.FromString(request_bytes)
+        self.requests.append(req)
+        if req.end_of_reply:
+            return EntropyResponse(
+                sequence_id=req.sequence_id, api_level=self.api_level
+            ).SerializeToString()
+        keying = ""
+        device = self.device_id
+        if req.has_seed and self.honour_seed:
+            gen = np.random.Generator(
+                np.random.Philox(key=req.seed, counter=[0, 0, 0, req.token_index])
+            )
+            data = gen.bytes(req.bytes_needed)
+            keying = "seed"
+            device = "prng_uniform"
+        else:
+            data = bytes([0x80]) * req.bytes_needed
+        if req.device and self.honour_pin:
+            device = req.device
+        if self.keying_override is not None:
+            keying = self.keying_override
+        return EntropyResponse(
+            data=data,
+            sequence_id=req.sequence_id,
+            device_id=device,
+            api_level=self.api_level,
+            keying=keying,
+        ).SerializeToString()
+
+    def unary_handle(self) -> Any:
+        """An ``AsyncMock`` unary handle that answers through :meth:`answer`."""
+        from unittest.mock import AsyncMock
+
+        return AsyncMock(side_effect=lambda request, **_kwargs: self.answer(request))
+
+
+class FakeServerBidiCall:
+    """A bidi call whose every ``write()`` is answered by a :class:`FakeEntropyServer`."""
+
+    def __init__(self, server: FakeEntropyServer) -> None:
+        import asyncio
+
+        self._server = server
+        self._queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.cancelled = False
+
+    async def write(self, request: bytes) -> None:
+        await self._queue.put(self._server.answer(request))
+
+    async def read(self) -> bytes | None:
+        return await self._queue.get()
+
+    def cancel(self) -> None:
+        self.cancelled = True

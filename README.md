@@ -76,7 +76,7 @@ Engine adapter calls pipeline.sample_token(logits_1d)
   │
   ├─ Entropy source ───────────── Fetch fresh random bytes
   │   (gRPC / system / timing /       just-in-time, after logits exist
-  │    openentropy / custom)          (10,000 bytes per token by default)
+  │    openentropy / custom)          (4,800 bytes per token by default) 
   │
   ├─ Signal amplification ─────── Convert the bytes → one float u ∈ (0,1)
   │   (z-score or ECDF)               via statistical aggregation
@@ -435,31 +435,33 @@ Per-request stateful: a ring buffer of the last `rba_buffer_n` emitted token ids
 
 ---
 
-## Raw or hashed entropy
+## Raw or AES-conditioned entropy
 
 A physical entropy device is not a perfect uniform source. The Dragonfly card this project runs on has a byte mean near 125 instead of 127.5, and its block means spread several times wider than independent bytes would. The default amplifier compares each token's byte mean with the ideal 127.5, so on raw bytes the draw `u` is skewed: measured on the live card, about 70% of draws fall below 0.1. An experiment that compares such a quantum arm with a uniform pseudo-random arm measures the device's byte histogram, not the source of the randomness. There are two ways to make the comparison fair. Both are selected per request and need a gRPC entropy server that implements them ([Qbert0G](https://github.com/Entropic-Science/Qbert0G) does).
 
-### Option 1: hashed (`hash_truncate`)
+### Option 1: AES-128 (`aes128`)
 
 ```json
 {"extra_args": {
-  "qr_conditioning_mode": "hash_truncate",
-  "qr_conditioning_hash": "sha256",
-  "qr_conditioning_in_bytes": 128,
-  "qr_conditioning_keep_bytes": 16,
+  "qr_conditioning_mode": "aes128",
+  "qr_conditioning_key": "00000000000000000000000000000000",
+  "qr_conditioning_discard_bits": 80,
+  "qr_sample_count": 4800,
   "qr_signal_amplifier_type": "zscore_mean",
   "qr_zscore_calibration_samples": 0
 }}
 ```
 
-The entropy server hashes its raw read in blocks of `in_bytes` and serves the first `keep_bytes` of each digest. The served bytes are uniform whatever the device's own distribution is, so the quantum arm can be compared directly with any uniform pseudo-random arm. At the defaults one served byte costs 8 raw bytes: a 10,000-byte token reads 80,000 bytes from the device, which adds no measurable latency on a PCIe card.
+This is the conditioning the ANU QRNG service publishes. The entropy server cuts its raw read into 16-byte blocks, encrypts each block on its own with AES-128 under one key, and serves the first `(128 - discard_bits) / 8` bytes of each output block. There is no chaining, no counter, no mixing with earlier reads and no key renewal: each served byte depends on its own raw block and the key only. The served bytes are uniform whatever the device's own distribution is, so the quantum arm can be compared directly with any uniform pseudo-random arm. At the defaults (the all-zero key, 80 bits discarded) every block yields 6 bytes: the standard 4,800-byte token reads 12,800 bytes from the device. qr-sampler never encrypts; the transform runs on the server.
 
 Two rules are fixed in code, here and in the server, and cannot be configured away:
 
-- **At least half of every digest is discarded**: `keep_bytes` is at most half the digest size (16 for `sha256` and `sha3_256`, 32 for `sha512` and `blake2b`). Serving more than half of a digest may compromise the integrity of the signal, so such a setting is refused with an error that says so.
-- **Every block holds at least twice the bytes it yields**: `in_bytes` is at least `2 * keep_bytes`.
+- **The key is exactly 128 bits**, written as 32 hexadecimal characters (either case; lower case in every echo and record). The key is public: it is echoed by the server and written to every token record, and it is never treated as a secret.
+- **At least half of every block is discarded**: `qr_conditioning_discard_bits` is one of 64, 72, 80, 88, 96, 104, 112, 120. Any other value is refused with: "Bits discarded must be a whole number of bytes between 64 and 120. Serving more than half of each block may compromise the integrity of the signal."
 
-The server echoes the conditioning it applied and qr-sampler refuses bytes without a matching echo, so a server that predates conditioning produces a labelled fallback token and never raw bytes passed off as hashed. Each token's record and token-log row carries the applied conditioning. Hashing is refused with the `server` amplifier (its draws are referenced to the raw device fingerprint), with calibration draws, with a seed, and on any source that is not a gRPC entropy server.
+The server echoes the conditioning it applied (`aes128;<key>;<discard_bits>`) and qr-sampler refuses bytes without a matching echo, so a server that predates AES conditioning produces a labelled fallback token and never raw bytes passed off as conditioned. Each token's record and token-log row carries the applied conditioning; a fallback token carries none. Conditioning is refused with the `server` amplifier (its draws are referenced to the raw device fingerprint), with calibration draws, and on any source that is not a gRPC entropy server (the in-engine seeded source included).
+
+`hash_truncate` (SHA-256, SHA-512, SHA3-256, BLAKE2b) was retired. A request that names it, or one of `qr_conditioning_hash`, `qr_conditioning_in_bytes`, `qr_conditioning_keep_bytes`, is refused with "`hash_truncate` conditioning (SHA-256, SHA-512, SHA3-256, BLAKE2b) was retired. Use mode `aes128` with a key and the bits discarded." It is never served raw or AES bytes in its place.
 
 ### Option 2: raw, with a matched control (`prng_resample`)
 
@@ -480,9 +482,33 @@ What to know before choosing this option:
 
 - The pool is a snapshot and the device drifts. On the live card the raw quantum z-mean was -2.2 while the pool recorded hours earlier gave -2.8. The match is close, not exact; record a fresh pool under a new name between study runs.
 - Both arms are skewed the same way, so the sampler behaves more greedily than its temperature suggests in both. The comparison is fair, but neither arm samples from the distribution the temperature strategy intends.
-- The control can also be hashed (`hash_truncate` applies to it like to any gRPC source), which gives a third arm: hashed pseudo-random bytes from the same pipeline.
+- The control can also be AES-conditioned (`aes128` applies to it like to any gRPC source), which gives a third arm: conditioned pseudo-random bytes from the same pipeline.
 
-Hashed is the mode the Entropic Science applications use by default (qr-llm-api, qr-llm-owui, qr-llm-evals). The matched control is available here and in Qbert0G for experiments that must keep the raw bytes; qr-llm-evals does not offer it.
+### The raw reference (`qr_reference`)
+
+A raw draw names what its byte mean is compared with. `ideal` (the default) is the fair byte, 127.5 with the uniform-byte spread, exactly as before the key existed. `frozen` is the serving card's characterised baseline; `sliding` is the card's own recent draws. The entropy server computes both and sends the mean and standard error it applied, and the `zscore_mean` amplifier turns the draw into `u = Phi((sample_mean - ref_mean) / ref_se)`.
+
+> A frozen baseline sees a sustained push, and it also reads the card's drift as a push. A sliding baseline removes drift, and with it any push that lasts longer than the window.
+
+What the statistic is, how each reference is computed, how the window is chosen and when a card is characterised again is described once, in Qbert0G's [`docs/INSTRUMENT.md`](https://github.com/Entropic-Science/Qbert0G/blob/main/docs/INSTRUMENT.md).
+
+On the qr-sampler side:
+
+```json
+{"extra_args": {
+  "qr_entropy_source_type": "quantum_grpc",
+  "qr_conditioning_mode": "raw",
+  "qr_reference": "sliding",
+  "qr_signal_amplifier_type": "zscore_mean",
+  "qr_zscore_calibration_samples": 0
+}}
+```
+
+- `frozen` and `sliding` are refused unless the mode is `raw`, the source is gRPC-backed, the amplifier is `zscore_mean`, calibration is 0, and `qr_population_mean` and `qr_population_std` are at their defaults.
+- The bytes are used only when the server reports the reference it applied. `sliding` asked and `frozen` applied is accepted: it is the cold start, before the server's window is full, and the record says so. Any other answer (none applied, the other one applied, an unusable standard error) gives a labelled fallback token, compared with the ideal byte.
+- Every raw token from a source the server tracks records both `z_frozen` and `z_sliding`, whichever drove the sampling, so a study can be read under the other reference afterwards. See [Per-request token log](#per-request-token-log) for the fields.
+
+AES-128 is the mode the Entropic Science applications use by default (qr-llm-api, qr-llm-owui, qr-llm-evals). The matched control is available here and in Qbert0G for experiments that must keep the raw bytes; qr-llm-evals does not offer it.
 
 ## Presets
 
@@ -616,13 +642,30 @@ line, one line per token:
 | `u_value` | The uniform draw that selected it |
 | `cdf_lo`, `cdf_hi` | The token's bracket: candidates are laid end to end in descending probability, and the token is the one whose bracket holds `u_value` |
 | `temperature_used`, `min_p_used`, `num_candidates` | The sampling settings in force for this token |
+| `choice_entropy` | The effective choice entropy of this token, in nats: `-sum q ln q` over the distribution `q` the draw selected from, after temperature, min-p, top-k, top-p and renormalisation. `exp(choice_entropy)` is the effective number of choices; one candidate gives 0.0. It depends on the distribution alone, not on `u` or on the source, so a fallback token has it too. It is not the model's entropy before the sampler acts (`shannon_entropy` on the in-process record), which the log does not carry |
 | `entropy_is_fallback` | Whether this draw came from the fallback source |
+| `sample_mean`, `sample_count` | The mean of the bytes the draw was made of, and how many there were (`null` on the server-draw path) |
+| `entropy_device` | The card or control that served the bytes, as the entropy server reported it (`null` when it reported none, and on a fallback token) |
+| `keying` | How a server control keyed the block: `seed`, `reply` or `nonce` (`null` for a card and on a fallback token) |
+| `ref_kind`, `ref_applied` | The raw reference asked for (`ideal`, `frozen`, `sliding`) and the one that drove `u` (`sliding` asked and `frozen` applied is the cold start) |
+| `ref_mean`, `ref_se` | The mean and standard error `u` was computed with: `u = Phi((sample_mean - ref_mean) / ref_se)`, clamped |
+| `z_frozen`, `z_sliding` | The server's `z` of this draw against the card's frozen baseline and against its sliding window, whichever drove the sampling (`null` where the server sent none) |
+| `ref_fingerprint`, `ref_window`, `ref_fill` | The hash of the fingerprint, the server's window length W, and the draws in the window for this draw |
 | `timestamp_ns` | When sampling of the token began |
 
 The first line also has `entropy_source_used` and `top_entries`: the candidates
 after temperature and truncation as `[token_id, probability]` pairs, most
 probable first, cut at the smallest set holding 0.9995 of the probability. Later
-lines leave the candidate list out, which keeps a line under about 250 bytes.
+lines leave the candidate list out, which keeps a line under about 650 bytes.
+
+One line is not a token: a reply frozen between two tokens by the engine's
+YieldingScheduler gets, when it comes back, the line
+`{"event": "freeze", "token_index": k, "frozen_ms": n}` (frozen before token
+`k`, for `n` milliseconds). It has `event` and no `token_id`; a reader of token
+lines skips it.
+
+The reference fields are on every row of a byte-path token. A fallback token's
+row, and a row on the server-draw path, has none of them.
 
 The log never changes sampling. The two keys are not part of the configuration,
 so a logged request has the same config hash and draws the same tokens as the
@@ -647,13 +690,12 @@ Environment-only settings (read outside the config model):
 | `QR_SIGNAL_AMPLIFIER_TYPE` | `qr_signal_amplifier_type` | `zscore_mean` | Signal amplification algorithm (`server` = server-draw mode) |
 | `QR_DRAW_SOURCE_ID` | `qr_draw_source_id` | *(empty)* | Source id for server-integrated draws (empty = server's API-key binding) |
 | `QR_DRAW_BLOCK_BYTES` | `qr_draw_block_bytes` | `0` | Raw block size for server-integrated draws (`0` = server default) |
-| `QR_SAMPLE_COUNT` | `qr_sample_count` | `10000` | Entropy bytes fetched per token |
+| `QR_SAMPLE_COUNT` | `qr_sample_count` | `4800` | Entropy bytes fetched per token (800 AES blocks at the default discard) |
 | `QR_POPULATION_MEAN` | `qr_population_mean` | `127.5` | Null-hypothesis mean for byte values |
 | `QR_POPULATION_STD` | `qr_population_std` | `73.612...` | Population std for uniform [0, 255] |
-| `QR_CONDITIONING_MODE` | `qr_conditioning_mode` | `raw` | `raw` serves the device's measured bytes; `hash_truncate` has the entropy server hash its raw read block by block and serve only the head of each digest (uniform bytes). gRPC sources and byte-path amplifiers only |
-| `QR_CONDITIONING_HASH` | `qr_conditioning_hash` | `sha256` | `hash_truncate`: `sha256`, `sha512`, `sha3_256` or `blake2b` |
-| `QR_CONDITIONING_IN_BYTES` | `qr_conditioning_in_bytes` | `128` | `hash_truncate`: raw bytes hashed per digest (at least 2 x keep) |
-| `QR_CONDITIONING_KEEP_BYTES` | `qr_conditioning_keep_bytes` | `16` | `hash_truncate`: leading digest bytes served (at most half the digest) |
+| `QR_CONDITIONING_MODE` | `qr_conditioning_mode` | `raw` | `raw` serves the device's measured bytes; `aes128` has the entropy server encrypt its raw read with AES-128 block by block and serve only the head of each output block (uniform bytes). gRPC sources and byte-path amplifiers only |
+| `QR_CONDITIONING_KEY` | `qr_conditioning_key` | `00000000000000000000000000000000` | `aes128`: the public 128-bit key, 32 hexadecimal characters |
+| `QR_CONDITIONING_DISCARD_BITS` | `qr_conditioning_discard_bits` | `80` | `aes128`: bits discarded from each 128-bit output block, one of 64, 72, ..., 120 (at least half) |
 | `QR_UNIFORM_CLAMP_EPSILON` | `qr_uniform_clamp_epsilon` | `1e-10` | Clamp u to avoid degenerate CDF |
 | `QR_TEMPERATURE_STRATEGY` | `qr_temperature_strategy` | `fixed` | Strategy: `fixed`, `edt`, `edt_paper`, `hvh_drift`, `coherence_gate`, `tt_exchange`, `evdt_tt`, `gdt`, `dynatemp`, `belltemp`, `mix_temperatures`, `ring_buffer_ar` |
 | `QR_COHERENCE_THRESHOLD` | `qr_coherence_threshold` | `3.5` | Minimum `coherence_z` for the gate to open |
@@ -671,10 +713,14 @@ Environment-only settings (read outside the config model):
 | `QR_TOP_P` | `qr_top_p` | `1.0` | Nucleus sampling threshold (`1.0` disables) |
 | `QR_MIN_P_BASE` | `qr_min_p_base` | `0.0` | Static min-p floor (`0.0` = strict no-op; strategy-emitted per-token min-p always wins) |
 | `QR_TRUNCATE_FIRST` | `qr_truncate_first` | `false` | Min-p on the raw distribution before temperature (truncate-first families) |
+| `QR_REFERENCE` | `qr_reference` | `ideal` | Raw reference: `ideal` (the fair byte), `frozen` (the card's characterised baseline) or `sliding` (the card's recent draws). The last two are applied by the entropy server and need `raw`, a gRPC source, `zscore_mean` and calibration 0 (see [The raw reference](#the-raw-reference-qr_reference)) |
+| `QR_ENTROPY_CARD` | `qr_entropy_card` | *(empty)* | Card pin: the device id that must serve every draw of the request (gRPC sources only). The bytes are used only when the server reports that card; otherwise the token is a labelled fallback |
+| — | `qr_seed` | none | Deterministic-lane seed. On `seeded_prng` it keys the in-engine source; on a gRPC source (`quantum_grpc` or a named instance) it is sent to the server as a control seed and the bytes are used only when the server reports `keying: seed` (see `docs/determinism.md` §5.3.1) |
 | `QR_BYPASS` | `qr_bypass` | `false` | Skip the qr pipeline; engine-native sampling for this request |
 | `QR_LOG_LEVEL` | `qr_log_level` | `summary` | Logging: `none`, `summary`, `full` |
 | `QR_DIAGNOSTIC_MODE` | `qr_diagnostic_mode` | `false` | Store all token records in memory |
-| — | `qr_token_log`, `qr_request_id` | off | Write this request's per-token log to `<QR_TOKEN_LOG_DIR>/<request id>.jsonl` (see [Per-request token log](#per-request-token-log)). Log controls only: they are not configuration and do not change the config hash or what is sampled. |
+| — | `qr_token_log`, `qr_request_id` | off | Write this request's per-token log to `<QR_TOKEN_LOG_DIR>/<request id>.jsonl` (see [Per-request token log](#per-request-token-log)). Log controls only: they are not configuration and do not change the config hash or what is sampled. `qr_request_id` is also the reply's identity: every draw sends it to the entropy server (which keeps one card per reply), and the end of the request releases it. A request without one gets a random id when it is added. |
+| — | `qr_request_class` | `interactive` | `interactive` or `research`. With the engine's YieldingScheduler on (`--scheduler-cls qr_sampler.engines.vllm.scheduler.YieldingScheduler`, see [deployments/qr-server/README.md](deployments/qr-server/README.md#interactive-first-the-freeze-of-research-replies)) a research reply is frozen between two tokens while an interactive request is generating. A log argument like `qr_request_id`: not configuration, no config hash change, nothing sampled changes; it reaches the entropy server as the draw's `request_class` (empty when the request sends none). |
 
 ---
 
@@ -776,6 +822,7 @@ For entropy sources that don't need a separate server, implement the `EntropySou
 from qr_sampler.entropy.base import EntropySource
 from qr_sampler.entropy.registry import register_entropy_source
 
+
 @register_entropy_source("my_source")
 class MyEntropySource(EntropySource):
     @property
@@ -832,7 +879,7 @@ from scipy import stats
 data = source.get_random_bytes(100_000)
 samples = np.frombuffer(data, dtype=np.uint8)
 
-stat, p_value = stats.kstest(samples / 255.0, 'uniform')
+stat, p_value = stats.kstest(samples / 255.0, "uniform")
 print(f"KS statistic: {stat:.6f}, p-value: {p_value:.6f}")
 # p-value should be > 0.05 for a good entropy source
 ```

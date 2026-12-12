@@ -186,11 +186,17 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
     # Qthought SPEAK lane — the user-visible voice. No top_k (the spoken turn is
     # free text with no structure to protect) over server-integrated 100 KiB
     # draws under the coherence-gated EDT temperature — the quantum randomness
-    # the entropy affords. The one cut is the top_p=0.95 far-tail guard that
-    # qr-llm-owui's creative lane proved on the shared engine (2026-07-10): an
-    # imperfect quantum uniform under an UNtruncated distribution lands in the
-    # garbage tail (word salad, premature EOS). Structural top_k/top_p
+    # the entropy affords. The one cut is a top_p=0.95 far-tail guard, taken
+    # from qr-llm-owui's creative lane on the shared engine (2026-07-10): an
+    # imperfect quantum uniform under an UNtruncated distribution landed in
+    # the garbage tail (word salad, premature EOS). Structural top_k/top_p
     # truncation stays on the REFLECT lane only.
+    #
+    # 2026-12-11: the chat's creative lane (qr-llm-owui, qr-llm-api) has
+    # dropped that guard, because AES-128 conditioned draws are uniform and
+    # the guard only removed real choices. qr-sampler never sent the chat's
+    # guard itself. This qthought preset keeps its own value until qthought
+    # decides; changing it would move the preset's config hash.
     #
     # 2026-11-02 Qwen3.8 retune (both qthought lanes + qthought_purity's gate):
     # qr-llm-research r07 re-measured the static ladder on the new checkpoint

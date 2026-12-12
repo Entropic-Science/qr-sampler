@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from qr_sampler.amplification.base import AmplificationResult, SignalAmplifier
+from qr_sampler.amplification.base import AmplificationResult, Reference, SignalAmplifier
 from qr_sampler.exceptions import SignalAmplificationError
 
 if TYPE_CHECKING:
@@ -156,17 +156,24 @@ class ZScoreMeanAmplifier(SignalAmplifier):
             config.population_std,
         )
 
-    def amplify(self, raw_bytes: bytes) -> AmplificationResult:
+    def amplify(self, raw_bytes: bytes, reference: Reference | None = None) -> AmplificationResult:
         """Convert raw entropy bytes into a uniform float.
 
         Args:
             raw_bytes: Raw entropy bytes from an entropy source.
+            reference: The raw reference the entropy server applied to this
+                draw, or ``None`` to compare with the amplifier's baseline
+                (the ideal byte, or the calibrated one).
 
         Returns:
             AmplificationResult with u in (eps, 1-eps) and diagnostics.
+            ``ref_mean`` and ``sem`` are the mean and standard error ``z``
+            was computed with, so ``u`` can be recomputed from
+            ``sample_mean`` and those two alone.
 
         Raises:
-            SignalAmplificationError: If raw_bytes is empty.
+            SignalAmplificationError: If raw_bytes is empty, or the reference's
+                standard error is not a positive finite number.
         """
         if not raw_bytes:
             raise SignalAmplificationError("Cannot amplify empty byte sequence")
@@ -175,9 +182,21 @@ class ZScoreMeanAmplifier(SignalAmplifier):
         n = len(samples)
         sample_mean = float(np.mean(samples))
 
-        # SEM is derived, never stored (invariant 5).
-        sem = self._population_std / math.sqrt(n)
-        z_score = (sample_mean - self._population_mean) / sem
+        if reference is None:
+            # SEM is derived, never stored (invariant 5).
+            ref_mean = self._population_mean
+            sem = self._population_std / math.sqrt(n)
+        else:
+            if not (math.isfinite(reference.se) and reference.se > 0.0) or not math.isfinite(
+                reference.mean
+            ):
+                raise SignalAmplificationError(
+                    f"raw reference needs a finite mean and a positive standard error "
+                    f"(got mean={reference.mean!r}, se={reference.se!r})"
+                )
+            ref_mean = reference.mean
+            sem = reference.se
+        z_score = (sample_mean - ref_mean) / sem
 
         # Normal CDF via error function: phi(z) = 0.5 * (1 + erf(z / sqrt(2)))
         u = 0.5 * (1.0 + math.erf(z_score / _SQRT2))
@@ -192,6 +211,7 @@ class ZScoreMeanAmplifier(SignalAmplifier):
                 "sample_mean": sample_mean,
                 "z_score": z_score,
                 "sem": sem,
+                "ref_mean": ref_mean,
                 "sample_count": n,
             },
         )

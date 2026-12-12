@@ -40,6 +40,14 @@ Payload contract (shape consumed by the OWUI-side readers):
 * ``gate``     — coherence-gate snapshot (``gate_open`` / ``gate_boost`` /
   ``coherence_valid``) when the writer has published one.
 * ``perf``     — the rolling per-stage sampling-cost aggregate, when present.
+* ``interactive_active`` — ``True`` while an interactive request is running
+  or waiting and research yields to it, ``False`` when none is, ``None`` when
+  the engine does not run the YieldingScheduler (no ``--scheduler-cls``) or
+  its state is older than :data:`FREEZE_STALE_AFTER_S`.
+* ``research_frozen`` — how many research requests the scheduler holds back
+  (frozen between two tokens, or not yet started); ``0`` whenever
+  ``interactive_active`` is not ``True``. A client whose research stream has
+  gone quiet keeps waiting while this is above zero.
 """
 
 from __future__ import annotations
@@ -47,7 +55,11 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from qr_sampler.telemetry.status_file import read_entropy_status, read_perf_status
+from qr_sampler.telemetry.status_file import (
+    read_entropy_status,
+    read_freeze_status,
+    read_perf_status,
+)
 
 #: Path served by the middleware; everything else passes straight through.
 HEALTH_PATH = "/health/entropy"
@@ -57,6 +69,25 @@ HEALTH_PATH = "/health/entropy"
 #: so a very old snapshot just means "no draws lately" — still honest data,
 #: but worth surfacing to a human reading the summary.
 STALE_AFTER_S: float = 900.0
+
+#: Age beyond which the scheduler's freeze state is not believed. While a
+#: freeze is on, the scheduler rewrites it at least every 5 s
+#: (``scheduler.HEARTBEAT_S``); an older one is from an engine that has gone.
+FREEZE_STALE_AFTER_S: float = 30.0
+
+
+def freeze_fields(now: float) -> dict[str, Any]:
+    """``interactive_active`` and ``research_frozen`` from the freeze status."""
+    status = read_freeze_status()
+    updated_at = status.get("updated_at") if isinstance(status, dict) else None
+    if not isinstance(status, dict) or not isinstance(updated_at, (int, float)):
+        return {"interactive_active": None, "research_frozen": 0}
+    if now - float(updated_at) > FREEZE_STALE_AFTER_S:
+        return {"interactive_active": None, "research_frozen": 0}
+    active = status.get("interactive_active") is True
+    frozen = status.get("research_frozen")
+    count = frozen if isinstance(frozen, int) and not isinstance(frozen, bool) else 0
+    return {"interactive_active": active, "research_frozen": max(0, count) if active else 0}
 
 
 def build_entropy_health_payload(now: float | None = None) -> dict[str, Any]:
@@ -72,6 +103,7 @@ def build_entropy_health_payload(now: float | None = None) -> dict[str, Any]:
 
     status = read_entropy_status()
     perf = read_perf_status()
+    freeze = freeze_fields(now)
 
     if not isinstance(status, dict):
         return {
@@ -88,6 +120,7 @@ def build_entropy_health_payload(now: float | None = None) -> dict[str, Any]:
             "updated_at": None,
             "age_s": None,
             "perf": perf,
+            **freeze,
         }
 
     updated_at = status.get("updated_at")
@@ -122,6 +155,7 @@ def build_entropy_health_payload(now: float | None = None) -> dict[str, Any]:
         "updated_at": updated_at,
         "age_s": age_s,
         "perf": perf,
+        **freeze,
     }
 
     # Coherence-gate block: present only when the gate writer has published.

@@ -488,6 +488,82 @@ The code change (spec in §6). The shape of it:
   `apply_parallel_rows` (thread order no longer matters), `max_num_seqs`,
   scheduling policy.
 
+### 5.3.1 Keyed controls on the entropy server (same-route arms)
+
+The seed can also key a PRNG control that lives on the entropy server
+(Qbert0G's `prng_uniform`, `prng_resample`, `prng_markov`), so that a control
+arm takes the same route as the quantum arm: the same gRPC source, the same
+transport, the same server. The request names a gRPC-backed source
+(`quantum_grpc`, or a named instance of it such as `qbert_prng_uniform`) and
+carries `qr_seed`:
+
+| Key | Value |
+|---|---|
+| `qr_entropy_source_type` | `quantum_grpc` or a named instance of it whose API key is bound to the control |
+| `qr_seed` | the request seed (evals derives it from the arm's seed, the eval, the prompt and the repetition) |
+| `qr_request_id` | the reply's identity (a log argument, not configuration) |
+| the rest of the envelope | as `deterministic_prng`: `zscore_mean` (or `zscore_thought`), calibration 0, prefetch off, no bypass, no `coherence_gate` |
+
+The deterministic-lane validator accepts a seed on such a source as well as on
+`seeded_prng`; every other rule of the lane applies unchanged. On any other
+source a seed is still refused.
+
+What happens per token:
+
+1. The adapter keeps the reply's identity in `_RequestState`: `qr_request_id`,
+   or a random id made when the request is added (that one does not survive an
+   engine preemption). It does **not** build a `SeededPrngSource`: the request
+   rides its source's pipeline.
+2. Every fetch carries a `DrawContext` to the source, which puts it in the
+   `EntropyRequest` message: `seed` and `has_seed`, `reply_id`, and
+   `token_index`, the length of the live output list, the same number
+   `SeededPrngSource.set_step` uses.
+3. The server keys the control with the seed as it is and the token index as
+   the position: `Philox(key=seed, counter=[0, 0, 0, token_index])`, the
+   generator of `entropy/seeded.py`. With conditioning off, the same seed,
+   position and draw size give the **same bytes on both routes**, so the same
+   `u` and (on deterministic logits) the same reply. The bytes do not depend on
+   what else the server serves, on concurrency, on arrival order or on a
+   restart.
+4. The engine uses the bytes only when the reply says `keying == "seed"`. A
+   card ignores a seed and reports no keying; a server older than the draw
+   context reports nothing. Either way the fetch is `EntropyUnavailableError`
+   and the token is a labelled fallback (`entropy_is_fallback`), never
+   unkeyed bytes under a determinism label. The token record and the token
+   log row carry `entropy_device` (the control or card that served) and
+   `keying`, so a reader can check every token.
+
+The vectors of the keyed generator are pinned in
+`tests/test_entropy/test_seeded.py` and in Qbert0G's tests: numpy promises
+stream stability for the bit generator, not for `Generator.bytes`, so a numpy
+upgrade on either side shows there first.
+
+`seeded_prng` itself is unchanged: a seeded request on it still gets its own
+per-request `SeededPrngSource` and never touches a server. The readiness check
+of a study compares the two routes token by token (`sample_mean` and `u_value`
+equal) before launch.
+
+A card pin (`qr_entropy_card`) travels the same way. Its bytes are used only
+when `device_id` equals the pin.
+
+**The raw reference and replay.** A raw request may name a reference
+(`qr_reference`: `ideal`, `frozen` or `sliding`; see Qbert0G's
+`docs/INSTRUMENT.md`). The amplifier then computes
+`u = Phi((sample_mean - ref_mean) / ref_se)` with the mean and standard error
+the server applied, and every token record and token log row carries
+`sample_mean`, `ref_mean` and `ref_se`, so `u` is always reproducible **from
+the record**. Whether it is reproducible **by generating again** depends on
+the reference:
+
+| Reference | `u` from the record | `u` by generating again |
+|---|---|---|
+| `ideal` | yes | yes, for the same bytes (a keyed control, or the in-engine seeded source) |
+| `frozen` | yes | yes, for the same bytes and the same fingerprint file (`ref_fingerprint`) |
+| `sliding` | yes | **no**: the window is every earlier read of the card, by any client, so a second run meets a different window. The record is the replay |
+
+A keyed control behind a tracked source keeps its keyed bytes under any
+reference; with `sliding`, only its `u` moves with the window.
+
 ### 5.4 Chatbot lane rules (qr-llm-owui)
 
 1. Add `deterministic_prng` to the Filter's `UserValves.preset` choices; when it
@@ -578,21 +654,24 @@ class SeededPrngSource(EntropySource):
     def __init__(self, seed: int, initial_step: int = 0) -> None:
         self._seed = seed
         self._step = initial_step
-        self._lock = threading.Lock()   # ABC thread-safety contract
+        self._lock = threading.Lock()  # ABC thread-safety contract
 
     @property
-    def name(self) -> str: return "seeded_prng"
-    def is_available(self) -> bool: return True
+    def name(self) -> str:
+        return "seeded_prng"
+
+    def is_available(self) -> bool:
+        return True
 
     def get_random_bytes(self, n: int) -> bytes:
         with self._lock:
             step = self._step
             self._step += 1
-        gen = np.random.Generator(
-            np.random.Philox(key=self._seed, counter=[0, 0, 0, step]))
+        gen = np.random.Generator(np.random.Philox(key=self._seed, counter=[0, 0, 0, step]))
         return gen.bytes(n)
 
-    def close(self) -> None: pass
+    def close(self) -> None:
+        pass
 ```
 
 Notes:
@@ -627,8 +706,9 @@ Notes:
   `resolve_config`, error if `defaults.seed is not None`.
 - Cross-field validation in `resolve.py` (single validation point, invariant 7),
   applied when `seed is not None`:
-  - `entropy_source_type` must be `"seeded_prng"` (and vice versa: `seeded_prng`
-    requires `seed`),
+  - `entropy_source_type` must be `"seeded_prng"` or a gRPC-backed source that
+    forwards the seed to a server control (§5.3.1); `seeded_prng` requires
+    `seed`,
   - `signal_amplifier_type ∈ {"zscore_mean", "zscore_thought"}`,
   - `zscore_calibration_samples == 0`,
   - `temperature_strategy` not in `{"coherence_gate"}` (stateless strongly

@@ -20,12 +20,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from qr_sampler.entropy.base import EntropySource
+from qr_sampler.entropy.base import PLAIN_CONTEXT, EntropySource
 
 if TYPE_CHECKING:
     import numpy as np
 
-    from qr_sampler.entropy.base import DrawMeta
+    from qr_sampler.entropy.base import ByteMeta, DrawContext, DrawMeta
 
 
 class InstanceNamedSource(EntropySource):
@@ -80,6 +80,22 @@ class InstanceNamedSource(EntropySource):
     def get_random_bytes_with_ticket(self, n: int, ticket: Any | None, **kwargs: Any) -> bytes:
         """Delegate to the wrapped source."""
         return self._inner.get_random_bytes_with_ticket(n, ticket, **kwargs)
+
+    def get_bytes(
+        self, n: int, ctx: DrawContext = PLAIN_CONTEXT, ticket: Any | None = None
+    ) -> tuple[bytes, ByteMeta]:
+        """Delegate to the wrapped source (the draw context included)."""
+        return self._inner.get_bytes(n, ctx, ticket)
+
+    def prefetch_bytes(
+        self, n: int, nonce: int | None = None, ctx: DrawContext = PLAIN_CONTEXT
+    ) -> Any | None:
+        """Delegate to the wrapped source."""
+        return self._inner.prefetch_bytes(n, nonce, ctx)
+
+    def release_reply(self, ctx: DrawContext) -> bool:
+        """Delegate to the wrapped source."""
+        return self._inner.release_reply(ctx)
 
     def get_draw(
         self, block_bytes: int, source_id: str, ticket: Any | None = None

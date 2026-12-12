@@ -5,7 +5,11 @@ CDF-based token selection. The amplification preserves even tiny biases
 in the entropy source.
 """
 
-from qr_sampler.amplification.base import AmplificationResult, SignalAmplifier
+from qr_sampler.amplification.base import (
+    AmplificationResult,
+    Reference,
+    SignalAmplifier,
+)
 from qr_sampler.amplification.ecdf import ECDFAmplifier
 from qr_sampler.amplification.registry import AmplifierRegistry
 from qr_sampler.amplification.zscore import ZScoreMeanAmplifier
@@ -15,6 +19,7 @@ __all__ = [
     "AmplificationResult",
     "AmplifierRegistry",
     "ECDFAmplifier",
+    "Reference",
     "SignalAmplifier",
     "ZScoreMeanAmplifier",
     "ZScoreThoughtAmplifier",

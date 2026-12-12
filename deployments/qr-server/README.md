@@ -179,18 +179,19 @@ solely by the background coherence monitor.
 
 `qr-sampler-vllm.service` sizes vLLM's running batch from `$SHARED_MAX_NUM_SEQS`
 (profile `.env`, **default 4** for quantum serving). Concurrency here is bounded
-by the *entropy*, not the GPUs: every generated token draws once from the single
-quantum draw card (`dragonfly-0`), so a handful of concurrent sequences is the
-sweet spot — they overlap prefill/compute while their per-token device reads
-serialize on the card's lock.
+by the *entropy*, not the GPUs: every generated token draws once from a
+quantum card of the `dragonfly` pool (`dragonfly-0`, `dragonfly-1`; one card per
+reply), so a handful of concurrent sequences is the sweet spot — they overlap
+prefill/compute while their per-token device reads serialize on their card's
+lock.
 
 - **Correctness at >1:** the per-draw freshness flush is preserved and
   independent draws never corrupt across sequences (on top of the device-level
   guarantee above). Daemon-side draw failover is **disabled**
-  (`server.failover_enabled=false`), so a momentarily busy `dragonfly-0` makes a
-  draw *wait* for the card rather than mis-route to the coherence-only
-  `dragonfly-1` (which has no draw fingerprint). This is why >1 became safe — a
-  hard-pinned `1` was previously used to sidestep that mis-routing.
+  (`server.failover_enabled=false`), so a momentarily busy card makes a draw
+  *wait* for it: a reply never moves to the other card, and a card that fails
+  mid-reply makes the rest of that reply a labelled fallback. This is why >1 is
+  safe — a hard-pinned `1` was previously used to sidestep mis-routing.
 - **Fairness:** qthought's always-on loop awaits each of its own turns before
   issuing the next, so an owui or external request waits at most a few in-flight
   sequences before it runs. Neither side locks the other out.
@@ -219,7 +220,7 @@ pre-initialised (union with the list above) and are selected per-request via
 `qr_entropy_source_type: "<instance name>"`; the instance name is carried
 end-to-end in diagnostics, so a PRNG lane is loudly labelled, never laundered.
 
-## Raw or hashed entropy, per request
+## Raw or AES-conditioned entropy, per request
 
 dragonfly-0's raw bytes are not uniform (byte mean near 125, block means
 several times more spread than independent bytes allow), and a byte-mean
@@ -229,20 +230,26 @@ request:
 
 | Mode | Request keys | What it does |
 |---|---|---|
-| Hashed | `qr_conditioning_mode: hash_truncate` (+ optional `qr_conditioning_hash`, `qr_conditioning_in_bytes`, `qr_conditioning_keep_bytes`) | Qbert0G hashes its raw read block by block and serves only the head of each digest. The served bytes are uniform; defaults are SHA-256 over 128 raw bytes, 16 kept (80,000 raw bytes per 10,000-byte token). |
+| AES-128 | `qr_conditioning_mode: aes128` (+ optional `qr_conditioning_key`, `qr_conditioning_discard_bits`) | Qbert0G encrypts its raw read with AES-128, one 16-byte block at a time under one public key, and serves only the first `(128 - discard_bits) / 8` bytes of each output block: the ANU QRNG service's conditioning. No chaining, no mixing with earlier reads. The served bytes are uniform; the defaults are the all-zero key and 80 bits discarded (6 bytes per block: 12,800 raw bytes per 4,800-byte token). |
 | Raw with a matched control | `qr_conditioning_mode: raw` (default) on the quantum arm; `qr_entropy_source_type: qbert_prng_resample` on the control arm | Both arms see the same non-uniform byte statistics: the control replays seeded windows of a frozen recorded dragonfly-0 pool. |
 
-Hashed needs the byte-path amplifier (`qr_signal_amplifier_type: zscore_mean`
+AES-128 needs the byte-path amplifier (`qr_signal_amplifier_type: zscore_mean`
 with `qr_zscore_calibration_samples: 0`): server-integrated draws are
 referenced to the raw device fingerprint and are refused with conditioning.
-At least half of every digest is always discarded (`keep_bytes` at most half
-the digest size, `in_bytes` at least twice `keep_bytes`); a request that asks
-for more is refused, because serving more of a digest may compromise the
-integrity of the signal. The
-entropy server echoes the conditioning it applied and qr-sampler refuses bytes
-without a matching echo, so a daemon that predates conditioning produces a
-labelled fallback token, never raw bytes passed off as hashed. Each token's
-record (and its token-log row) carries the applied conditioning.
+The key is exactly 32 hexadecimal characters and is public: it is echoed and
+recorded, never treated as a secret. Bits discarded are a whole number of
+bytes between 64 and 120; a request that asks for fewer is refused, because
+serving more than half of each block may compromise the integrity of the
+signal. The entropy server echoes what it applied
+(`qr-conditioning-applied: aes128;<key>;<bits>`) and qr-sampler refuses bytes
+without a matching echo, so a daemon that predates AES conditioning produces
+a labelled fallback token, never raw bytes passed off as conditioned. Each
+token's record (and its token-log row) carries the applied conditioning.
+
+`hash_truncate` (SHA-256, SHA-512, SHA3-256, BLAKE2b) was retired. A request
+that names it, or one of `qr_conditioning_hash`, `qr_conditioning_in_bytes`,
+`qr_conditioning_keep_bytes`, is refused with a message that names the
+replacement.
 
 ## Process defaults: none of any application's
 
@@ -251,7 +258,7 @@ the defaults that every request merges over, so whatever a request leaves
 unset is inherited from it. This profile used to carry
 `QR_PRESET=qthought_think`, and the other callers silently inherited its
 `server` amplifier, its 6,000-byte draw and its 200 calibration draws. The
-engine's defaults are now the library's own (`zscore_mean`, 10,000 bytes per
+engine's defaults are now the library's own (`zscore_mean`, 4,800 bytes per
 token, no calibration, fixed T=1), and the rule for every caller is: send the
 whole envelope. qr-llm-api, qr-llm-owui and qr-llm-evals each pin the
 amplifier, the calibration count, `qr_sample_count` and the conditioning in
@@ -436,6 +443,68 @@ For PRNG-vs-QRNG study sessions, flip `provenance.strict: true` in
 `qbert0g.config.yaml` so a provenance write failure **fails the draw** instead
 of logging-and-serving — a study arm must never contain unattributable bytes.
 Ship-state is `false` (availability over auditability for day-to-day serving).
+
+## Interactive first: the freeze of research replies
+
+Every request is `interactive` (a person is waiting) or `research` (nobody
+is), by its `qr_request_class` in `vllm_xargs`. A request that sends no class is
+interactive, so a client from before this change is never frozen. The class is
+a log argument like `qr_request_id`: it never enters the sampler configuration
+and changes no config hash and nothing that is sampled. It reaches Qbert0G as
+the draw context's `request_class`.
+
+`--scheduling-policy priority` only orders the waiting queue: an interactive
+request gets ahead of waiting research, but running research keeps running
+beside it. The freeze goes further. With
+
+```
+QR_SCHEDULER_ARGS=--scheduler-cls qr_sampler.engines.vllm.scheduler.YieldingScheduler
+```
+
+in the profile `.env`, while any interactive request is running or waiting the
+engine preempts every running research request (vLLM's own preemption: the
+reply keeps its tokens, gives up its KV cache and waits) and admits no new one.
+When no interactive request is left the research replies come back, vLLM
+recomputes their prefix and each continues at its next token. So a reply is
+frozen between two tokens, every research reply is treated the same way in the
+same step whatever its arm, source or card, and with no interactive traffic (or
+no research) the engine schedules exactly as without the flag.
+
+**The flag is the switch.** `QR_SCHEDULER_ARGS` empty (the default) means no
+freeze and no other change. The scheduler subclasses vLLM internals that are not
+a public API (`running`, `waiting`, `_preempt_request`, `_free_request`,
+`SchedulerOutput.preempted_req_ids`), read from **vLLM 0.17.0**. Before turning
+it on, confirm the box's vLLM version (`vllm --version`) and run
+`pytest tests/test_engines/test_vllm_scheduler.py` in the engine's environment:
+its contract tests run against the installed vLLM there (they skip elsewhere).
+With `--async-scheduling` in effect a preempted reply may have a token in
+flight; vLLM's own preemption has the same case, but check a frozen reply's
+token log on the box before relying on it.
+
+What a freeze keeps:
+
+- **The sampler state.** The scheduler records each freeze of a request that
+  has a `qr_request_id` in `QR_FREEZE_DIR` (default `/tmp/qr_sampler_freeze`,
+  one small file per frozen request, deleted when the request finishes). When
+  vLLM removes the frozen request from the batch, the logits processor parks
+  its state (the HVH-Drift averages, the open token log, the reply id) instead
+  of dropping it, and restores it when the request is added again. The
+  scheduler and the logits processor run in different processes on this box
+  (pipeline parallelism), which is why the record is a file. A request without
+  a `qr_request_id` is frozen all the same and behaves as after any preemption:
+  its state is rebuilt.
+- **Freshness.** Every client pins prefetch off, so the bytes of the token after
+  a freeze are measured when that token is sampled, never during the freeze.
+- **The card.** A parked reply sends no `end_of_reply`, so Qbert0G keeps it on
+  its card.
+
+How a freeze is recorded: on its return the reply's token log gets one row
+`{"event": "freeze", "token_index": k, "frozen_ms": n}` (frozen between tokens
+`k - 1` and `k`, for `n` ms), and `GET /health/entropy` reports
+`interactive_active` (`null` without the scheduler) and `research_frozen` (how
+many research requests are held back). A client whose research stream has gone
+quiet keeps waiting while `research_frozen` is above zero; a frozen reply is not
+a failed one.
 
 ## `GET /health/entropy` — the passive health route
 

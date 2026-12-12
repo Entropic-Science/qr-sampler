@@ -22,7 +22,11 @@ from typing import Any
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from qr_sampler.config.conditioning import conditioning_problem
+from qr_sampler.config.conditioning import (
+    DEFAULT_DISCARD_BITS,
+    DEFAULT_KEY,
+    conditioning_problem,
+)
 from qr_sampler.exceptions import ConfigValidationError
 
 #: Marker for per-request-overridable fields (see module docstring).
@@ -34,6 +38,14 @@ _PER_REQUEST: dict[str, Any] = {"per_request": True}
 #: calibration array per build) and ``server`` (server-side integration)
 #: cannot reproduce ``u`` from the bytes and are excluded.
 DETERMINISTIC_LANE_AMPLIFIERS: frozenset[str] = frozenset({"zscore_mean", "zscore_thought"})
+
+#: The raw references a request may name (``qr_reference``, spec 5.3).
+#: ``ideal`` compares the draw with the fair byte, as before the field
+#: existed; ``frozen`` and ``sliding`` are applied by the entropy server.
+REFERENCES: tuple[str, ...] = ("ideal", "frozen", "sliding")
+
+#: The references the entropy server applies and must confirm.
+SERVER_REFERENCES: frozenset[str] = frozenset({"frozen", "sliding"})
 
 #: Temperature strategies structurally incompatible with a seeded request:
 #: ``coherence_gate`` boosts on live server-computed cross-device coherence,
@@ -392,7 +404,10 @@ class QRSamplerConfig(BaseSettings):
         # amplified signals while halving the per-token gRPC payload
         # (and the colocation-bound backbone RTT cost — see
         # ``qrng_colocation_constraint`` auto-memory).
-        default=10000,
+        # 2026-12: 10000 → 4800, the standard draw of the stack: 800 AES
+        # blocks per token (12,800 raw bytes at the default 80 bits
+        # discarded). Every client still states the size per request.
+        default=4800,
         description="Number of entropy bytes to fetch per token",
         json_schema_extra=_PER_REQUEST,
     )
@@ -442,34 +457,62 @@ class QRSamplerConfig(BaseSettings):
         default="raw",
         description=(
             "Entropy conditioning: 'raw' serves the device's measured bytes "
-            "untouched; 'hash_truncate' has the entropy server hash its raw "
-            "read block by block and serve only the head of each digest, so "
-            "the served bytes are uniform whatever the device's own byte "
-            "distribution is. Needs a gRPC entropy source and a byte-path "
-            "amplifier (not 'server')."
+            "untouched; 'aes128' has the entropy server encrypt its raw read "
+            "with AES-128, one 16-byte block at a time under one public key, "
+            "and serve only the head of each output block (the ANU QRNG "
+            "service's conditioning). Needs a gRPC entropy source and a "
+            "byte-path amplifier (not 'server')."
         ),
         json_schema_extra=_PER_REQUEST,
     )
-    conditioning_hash: str = Field(
-        default="sha256",
-        description="hash_truncate: hash function (sha256, sha512, sha3_256, blake2b)",
-        json_schema_extra=_PER_REQUEST,
-    )
-    conditioning_in_bytes: int = Field(
-        default=128,
-        ge=1,
+    conditioning_key: str = Field(
+        default=DEFAULT_KEY,
         description=(
-            "hash_truncate: raw bytes hashed per digest. Must be at least "
-            "2 * conditioning_keep_bytes."
+            "aes128: the public AES-128 key, 32 hexadecimal characters "
+            "(default all zeros). Not a secret: echoed and recorded."
         ),
         json_schema_extra=_PER_REQUEST,
     )
-    conditioning_keep_bytes: int = Field(
-        default=16,
-        ge=1,
+    conditioning_discard_bits: int = Field(
+        default=DEFAULT_DISCARD_BITS,
         description=(
-            "hash_truncate: leading bytes of each digest that are served. At "
-            "most half the digest: the rest is always discarded."
+            "aes128: bits discarded from each 128-bit output block, a whole "
+            "number of bytes between 64 and 120 (default 80: 6 bytes served "
+            "per block)."
+        ),
+        json_schema_extra=_PER_REQUEST,
+    )
+
+    # --- Card pin (per-request overridable) ---
+
+    entropy_card: str = Field(
+        default="",
+        max_length=128,
+        description=(
+            "Card pin (qr_entropy_card): the device id of the card that must "
+            "serve every draw of this request; empty lets the entropy server "
+            "choose. Sent in each EntropyRequest; the bytes are used only "
+            "when the server reports that card served them, else the token "
+            "is a labelled fallback. Needs a gRPC-backed source."
+        ),
+        json_schema_extra=_PER_REQUEST,
+    )
+
+    # --- Raw reference (per-request overridable) ---
+
+    reference: str = Field(
+        default="ideal",
+        description=(
+            "Raw reference (qr_reference): what a raw draw's byte mean is "
+            "compared with. 'ideal' (default) is the fair byte, 127.5 with "
+            "the uniform-byte spread, as before this field existed. 'frozen' "
+            "is the serving card's characterised baseline and 'sliding' its "
+            "own recent draws; both are applied by the entropy server, which "
+            "sends the mean and standard error it used. 'sliding' is served "
+            "with 'frozen' until the server's window is full (cold start). "
+            "'frozen' and 'sliding' need conditioning_mode='raw', a "
+            "gRPC-backed source, the 'zscore_mean' amplifier, calibration 0 "
+            "and the default population_mean and population_std."
         ),
         json_schema_extra=_PER_REQUEST,
     )
@@ -1043,9 +1086,8 @@ class QRSamplerConfig(BaseSettings):
         """
         problem = conditioning_problem(
             self.conditioning_mode,
-            self.conditioning_hash,
-            self.conditioning_in_bytes,
-            self.conditioning_keep_bytes,
+            self.conditioning_key,
+            self.conditioning_discard_bits,
         )
         if problem is not None:
             raise ConfigValidationError(problem)
@@ -1053,21 +1095,69 @@ class QRSamplerConfig(BaseSettings):
             return self
         if self.signal_amplifier_type == "server":
             raise ConfigValidationError(
-                "conditioning_mode='hash_truncate' applies to the byte path; "
+                "conditioning_mode='aes128' applies to the byte path; "
                 "signal_amplifier_type='server' draws integrate raw blocks on the "
                 "entropy server. Use a byte-path amplifier (e.g. 'zscore_mean')."
             )
         if self.zscore_calibration_samples > 0:
             raise ConfigValidationError(
-                "conditioning_mode='hash_truncate' serves uniform bytes, which need "
+                "conditioning_mode='aes128' serves uniform bytes, which need "
                 "no baseline calibration (and calibration reads raw blocks); set "
                 "zscore_calibration_samples=0."
             )
         if self.entropy_source_type in CONDITIONING_UNSUPPORTED_SOURCES:
             raise ConfigValidationError(
-                f"conditioning_mode='hash_truncate' is applied by a gRPC entropy "
+                f"conditioning_mode='aes128' is applied by a gRPC entropy "
                 f"server; entropy_source_type={self.entropy_source_type!r} cannot "
                 "apply it."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_reference(self) -> QRSamplerConfig:
+        """Cross-validate the raw reference (spec 5.6).
+
+        ``frozen`` and ``sliding`` are applied by the entropy server to raw
+        bytes and turned into ``u`` by the ``zscore_mean`` amplifier, so they
+        need all of: raw conditioning, a gRPC-backed source, that amplifier,
+        no calibration draws (they would set a second baseline), and the
+        default population parameters (so one request has one meaning: the
+        server's reference replaces them).
+        """
+        if self.reference not in REFERENCES:
+            raise ConfigValidationError(
+                f"reference={self.reference!r} is not one of {', '.join(REFERENCES)}"
+            )
+        if self.reference not in SERVER_REFERENCES:
+            return self
+        asked = f"reference={self.reference!r}"
+        if self.conditioning_mode != "raw":
+            raise ConfigValidationError(
+                f"{asked} applies to raw draws only (conditioning_mode={self.conditioning_mode!r})."
+            )
+        if not self.is_grpc_backed:
+            raise ConfigValidationError(
+                f"{asked} is applied by a gRPC entropy server; "
+                f"entropy_source_type={self.entropy_source_type!r} has none."
+            )
+        if self.signal_amplifier_type != "zscore_mean":
+            raise ConfigValidationError(
+                f"{asked} needs signal_amplifier_type='zscore_mean' "
+                f"(got {self.signal_amplifier_type!r})."
+            )
+        if self.zscore_calibration_samples != 0:
+            raise ConfigValidationError(
+                f"{asked} needs zscore_calibration_samples=0: calibration "
+                "draws would set a second baseline."
+            )
+        defaults = type(self).model_fields
+        if (
+            self.population_mean != defaults["population_mean"].default
+            or self.population_std != defaults["population_std"].default
+        ):
+            raise ConfigValidationError(
+                f"{asked} replaces the population baseline; leave population_mean "
+                "and population_std at their defaults."
             )
         return self
 
@@ -1083,17 +1173,31 @@ class QRSamplerConfig(BaseSettings):
         :class:`~qr_sampler.exceptions.ConfigValidationError` (NOT a pydantic
         ``ValidationError``) per the config-surface convention.
 
-        The seed and the ``seeded_prng`` source imply each other: a seed
-        without the keyed source would silently sample QRNG bytes under a
-        determinism label, and the keyed source without a seed has no key.
-        The remaining rules pin every stage that could reintroduce
-        order-dependence or unreproducible state.
+        A seed keys one of two sources: the in-engine ``seeded_prng``
+        source, or a PRNG control behind a gRPC-backed source
+        (``quantum_grpc`` or a named instance of it), which forwards the
+        seed to the entropy server as the control seed; the engine refuses
+        the bytes unless the server reports ``keying == "seed"``. A seed on
+        any other source would sample unkeyed bytes under a determinism
+        label, and ``seeded_prng`` without a seed has no key. The remaining
+        rules pin every stage that could reintroduce order-dependence or
+        unreproducible state, on both routes.
+
+        The card pin is checked here too: it needs a gRPC-backed source.
         """
+        if self.entropy_card and not self.is_grpc_backed:
+            raise ConfigValidationError(
+                f"entropy_card={self.entropy_card!r} pins a card of a gRPC "
+                f"entropy server; entropy_source_type="
+                f"{self.entropy_source_type!r} has none."
+            )
         if self.seed is None and self.entropy_source_type != "seeded_prng":
             return self
-        if self.entropy_source_type != "seeded_prng":
+        if self.entropy_source_type != "seeded_prng" and not self.is_grpc_backed:
             raise ConfigValidationError(
                 f"seed={self.seed} requires entropy_source_type='seeded_prng' "
+                f"or a gRPC-backed source (quantum_grpc or a named instance of "
+                f"it) that forwards it to a server control "
                 f"(got {self.entropy_source_type!r}). Use the "
                 f"'deterministic_prng' preset, which pins the whole "
                 f"deterministic envelope."
@@ -1155,6 +1259,20 @@ class QRSamplerConfig(BaseSettings):
                 stacklevel=2,
             )
         return self
+
+    @property
+    def is_grpc_backed(self) -> bool:
+        """True when ``entropy_source_type`` fetches from a gRPC entropy server.
+
+        That is ``quantum_grpc`` itself or a declared instance of it in
+        ``entropy_source_instances``: the sources whose requests carry the
+        draw context (seed, card pin, reply id, token index).
+        """
+        source = self.entropy_source_type
+        if source == "quantum_grpc":
+            return True
+        spec = self.entropy_source_instances.get(source)
+        return isinstance(spec, dict) and spec.get("type") == "quantum_grpc"
 
     # --- Engine adapter (infrastructure; NOT per-request overridable) ---
 

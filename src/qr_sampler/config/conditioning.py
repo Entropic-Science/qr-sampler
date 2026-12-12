@@ -3,20 +3,30 @@
 Two modes, selected per request with ``conditioning_mode``:
 
 - ``raw`` (default) — the server's measured bytes, untouched.
-- ``hash_truncate`` — the server cuts its raw read into
-  ``conditioning_in_bytes`` blocks, hashes each block on its own, and
-  serves only the first ``conditioning_keep_bytes`` of each digest. The
-  served bytes are uniform whatever the device's own byte distribution
-  is, and they are always much shorter than the raw read they came from.
+- ``aes128`` — the server encrypts its raw read with AES-128, one
+  16-byte block at a time under one public key (no chaining, no counter,
+  no mixing with earlier reads), and serves only the first
+  ``(128 - conditioning_discard_bits) / 8`` bytes of each output block.
+  This is the conditioning the ANU QRNG service publishes. At the
+  defaults (all-zero key, 80 bits discarded) every 16 raw bytes give 6
+  served bytes.
 
 The transform itself runs on the entropy server (Qbert0G,
-``qbert0g.profiles.hash_truncate`` is the normative definition); this
-module only carries the selection: validation, the gRPC metadata that
-asks for it, and the canonical string the server echoes back.
+``qbert0g.profiles.aes128_truncate`` is the normative definition); this
+package never encrypts. This module only carries the selection:
+validation, the gRPC metadata that asks for it, and the canonical string
+the server echoes back.
 
-Two rules are fixed and mirror the server's: at most half of every
-digest is kept, and every block holds at least twice the bytes it
-yields.
+The key is public. It is a setting like any other: echoed by the
+server, written to every token record, never redacted.
+
+Two rules are fixed and mirror the server's: the key is exactly 128 bits
+(32 hexadecimal characters), and the bits discarded are a whole number
+of bytes between 64 and 120, so at most half of every block is served.
+
+``hash_truncate`` (SHA-256, SHA-512, SHA3-256, BLAKE2b) was retired.
+Its mode and its three per-request keys are refused with
+:data:`RETIREMENT_MESSAGE` wherever they arrive.
 
 This module is deliberately dependency-free (stdlib only) so the config
 model can validate with it and the gRPC source can send with it.
@@ -25,72 +35,105 @@ model can validate with it and the gRPC source can send with it.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Final
 
 #: Accepted ``conditioning_mode`` values.
-CONDITIONING_MODES: frozenset[str] = frozenset({"raw", "hash_truncate"})
+CONDITIONING_MODES: Final[frozenset[str]] = frozenset({"raw", "aes128"})
 
-#: Accepted ``conditioning_hash`` values -> digest size in bytes.
-CONDITIONING_HASHES: dict[str, int] = {
-    "sha256": 32,
-    "sha512": 64,
-    "sha3_256": 32,
-    "blake2b": 64,
-}
+#: Bytes per AES block (input and output).
+AES_BLOCK_BYTES: Final[int] = 16
+
+#: Accepted ``conditioning_discard_bits`` values: whole bytes, at least half.
+DISCARD_BITS_ALLOWED: Final[tuple[int, ...]] = (64, 72, 80, 88, 96, 104, 112, 120)
+
+#: Defaults of the two parameters (the ANU service's selection).
+DEFAULT_KEY: Final[str] = "0" * 32
+DEFAULT_DISCARD_BITS: Final[int] = 80
+
+#: Refusal text for bits discarded outside :data:`DISCARD_BITS_ALLOWED`.
+HALF_RULE_MESSAGE: Final[str] = (
+    "Bits discarded must be a whole number of bytes between 64 and 120. "
+    "Serving more than half of each block may compromise the integrity of the signal."
+)
+
+#: Refusal text for the retired hash conditioning, wherever it is named.
+RETIREMENT_MESSAGE: Final[str] = (
+    "`hash_truncate` conditioning (SHA-256, SHA-512, SHA3-256, BLAKE2b) was "
+    "retired. Use mode `aes128` with a key and the bits discarded."
+)
+
+#: The retired mode value.
+RETIRED_MODE: Final[str] = "hash_truncate"
+
+#: The retired per-request keys (``vllm_xargs``), refused on sight.
+RETIRED_KEYS: Final[frozenset[str]] = frozenset(
+    {"qr_conditioning_hash", "qr_conditioning_in_bytes", "qr_conditioning_keep_bytes"}
+)
 
 #: gRPC request metadata keys (the entropy server's contract).
-MODE_HEADER = "qr-conditioning"
-HASH_HEADER = "qr-conditioning-hash"
-IN_BYTES_HEADER = "qr-conditioning-in-bytes"
-KEEP_BYTES_HEADER = "qr-conditioning-keep-bytes"
+MODE_HEADER: Final[str] = "qr-conditioning"
+KEY_HEADER: Final[str] = "qr-conditioning-key"
+DISCARD_BITS_HEADER: Final[str] = "qr-conditioning-discard-bits"
 #: Initial-metadata key the server answers with: what it applied.
-APPLIED_HEADER = "qr-conditioning-applied"
+APPLIED_HEADER: Final[str] = "qr-conditioning-applied"
+
+_HEX_DIGITS: Final[frozenset[str]] = frozenset("0123456789abcdef")
 
 
-def conditioning_problem(mode: str, hash_name: str, in_bytes: int, keep_bytes: int) -> str | None:
+def _key_problem(key: str) -> str | None:
+    if not isinstance(key, str) or len(key) != 32 or not set(key.lower()) <= _HEX_DIGITS:
+        return f"conditioning_key must be exactly 128 bits (32 hexadecimal characters), got {key!r}"
+    return None
+
+
+def conditioning_problem(mode: str, key: str, discard_bits: int) -> str | None:
     """Why this selection is invalid, or ``None`` when it is fine.
 
     ``raw`` ignores the parameters (they keep their defaults on every
     raw request, so they cannot be required to be absent).
     """
+    if mode == RETIRED_MODE:
+        return RETIREMENT_MESSAGE
     if mode not in CONDITIONING_MODES:
         return f"conditioning_mode must be one of {sorted(CONDITIONING_MODES)}, got {mode!r}"
     if mode == "raw":
         return None
-    if hash_name not in CONDITIONING_HASHES:
-        return f"conditioning_hash must be one of {sorted(CONDITIONING_HASHES)}, got {hash_name!r}"
-    digest_size = CONDITIONING_HASHES[hash_name]
-    if not 1 <= keep_bytes <= digest_size // 2:
-        return (
-            f"conditioning_keep_bytes must be between 1 and {digest_size // 2} for "
-            f"{hash_name}, got {keep_bytes}: at least half of every digest must be "
-            "discarded, serving more may compromise the integrity of the signal"
-        )
-    if in_bytes < 2 * keep_bytes:
-        return (
-            f"conditioning_in_bytes must be at least 2 * conditioning_keep_bytes "
-            f"({2 * keep_bytes}), got {in_bytes}"
-        )
+    key_problem = _key_problem(key)
+    if key_problem is not None:
+        return key_problem
+    if isinstance(discard_bits, bool) or discard_bits not in DISCARD_BITS_ALLOWED:
+        return HALF_RULE_MESSAGE
     return None
 
 
 @dataclass(frozen=True, slots=True)
 class Conditioning:
-    """One request's conditioning selection."""
+    """One request's conditioning selection.
+
+    ``key`` is stored in lower case, as every echo and record writes it.
+    """
 
     mode: str = "raw"
-    hash: str = ""
-    in_bytes: int = 0
-    keep_bytes: int = 0
+    key: str = DEFAULT_KEY
+    discard_bits: int = DEFAULT_DISCARD_BITS
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "key", self.key.lower())
 
     @property
     def is_raw(self) -> bool:
         return self.mode == "raw"
 
+    @property
+    def kept_bytes(self) -> int:
+        """Bytes served from each 16-byte output block (6 at the default)."""
+        return (128 - self.discard_bits) // 8
+
     def canonical(self) -> str:
-        """The string the server echoes, e.g. ``hash_truncate;sha256;128;16``."""
+        """The string the server echoes, e.g. ``aes128;000...0;80``."""
         if self.is_raw:
             return "raw"
-        return f"{self.mode};{self.hash};{self.in_bytes};{self.keep_bytes}"
+        return f"{self.mode};{self.key};{self.discard_bits}"
 
     def metadata(self) -> tuple[tuple[str, str], ...]:
         """gRPC metadata asking the server for this conditioning.
@@ -102,27 +145,30 @@ class Conditioning:
             return ()
         return (
             (MODE_HEADER, self.mode),
-            (HASH_HEADER, self.hash),
-            (IN_BYTES_HEADER, str(self.in_bytes)),
-            (KEEP_BYTES_HEADER, str(self.keep_bytes)),
+            (KEY_HEADER, self.key),
+            (DISCARD_BITS_HEADER, str(self.discard_bits)),
         )
 
     def raw_bytes_needed(self, out_bytes: int) -> int:
-        """Raw bytes the server reads to serve *out_bytes* (cost of a fetch)."""
+        """Raw bytes the server reads to serve *out_bytes* (cost of a fetch).
+
+        Whole blocks: ``ceil(out / kept_bytes) * 16`` (12,800 for the
+        standard 4,800-byte draw at the default).
+        """
         if self.is_raw:
             return out_bytes
-        return -(-out_bytes // self.keep_bytes) * self.in_bytes
+        return -(-out_bytes // self.kept_bytes) * AES_BLOCK_BYTES
 
 
 RAW = Conditioning()
 
 
-def conditioning_of(mode: str, hash_name: str, in_bytes: int, keep_bytes: int) -> Conditioning:
-    """The selection for a validated config's four fields.
+def conditioning_of(mode: str, key: str, discard_bits: int) -> Conditioning:
+    """The selection for a validated config's three fields.
 
     Parameters are dropped on ``raw`` so every raw selection is the one
-    :data:`RAW` value regardless of the (unused) parameter defaults.
+    :data:`RAW` value regardless of the (unused) parameter values.
     """
     if mode == "raw":
         return RAW
-    return Conditioning(mode=mode, hash=hash_name, in_bytes=in_bytes, keep_bytes=keep_bytes)
+    return Conditioning(mode=mode, key=key, discard_bits=discard_bits)

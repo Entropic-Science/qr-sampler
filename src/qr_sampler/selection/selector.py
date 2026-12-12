@@ -115,6 +115,7 @@ class TokenSelector:
                 token_prob=1.0,
                 num_candidates=1,
                 diagnostics={"greedy": True},
+                choice_entropy=0.0,
             )
 
         vocab_size = logits.size
@@ -164,7 +165,7 @@ class TokenSelector:
             raise TokenSelectionError("No candidate tokens survived top-k and top-p filtering")
 
         # 6-8. CDF selection.
-        vocab_idx, rank, prob, num_candidates, cdf_lo, cdf_hi = self._cdf_select_bracket(
+        vocab_idx, rank, prob, num_candidates, cdf_lo, cdf_hi, entropy = self._cdf_select_entropy(
             probs, u, num_candidates=num_candidates
         )
 
@@ -185,6 +186,7 @@ class TokenSelector:
             token_prob=prob,
             num_candidates=num_candidates,
             diagnostics=diagnostics,
+            choice_entropy=entropy,
         )
 
     def _select_compact_top_k(
@@ -248,7 +250,7 @@ class TokenSelector:
         if effective_n == 0:
             raise TokenSelectionError("No candidate tokens survived top-k and top-p filtering")
 
-        sub_idx, rank, prob, num_candidates, cdf_lo, cdf_hi = self._cdf_select_bracket(
+        sub_idx, rank, prob, num_candidates, cdf_lo, cdf_hi, entropy = self._cdf_select_entropy(
             probs, u, num_candidates=num_candidates
         )
 
@@ -272,6 +274,7 @@ class TokenSelector:
             token_prob=prob,
             num_candidates=num_candidates,
             diagnostics=diagnostics,
+            choice_entropy=entropy,
         )
 
     def _select_truncate_first(
@@ -328,6 +331,7 @@ class TokenSelector:
                 token_prob=1.0,
                 num_candidates=1,
                 diagnostics={"greedy": True, "truncate_first": True},
+                choice_entropy=0.0,
             )
 
         # 1. Top-k on raw logits.
@@ -354,7 +358,9 @@ class TokenSelector:
             raise TokenSelectionError("No candidate tokens survived top-k and top-p filtering")
 
         # 6-8. CDF selection.
-        vocab_idx, rank, prob, num_candidates, cdf_lo, cdf_hi = self._cdf_select_bracket(probs, u)
+        vocab_idx, rank, prob, num_candidates, cdf_lo, cdf_hi, entropy = self._cdf_select_entropy(
+            probs, u
+        )
 
         diagnostics: dict[str, Any] = {
             "effective_top_k": effective_k,
@@ -374,6 +380,7 @@ class TokenSelector:
             token_prob=prob,
             num_candidates=num_candidates,
             diagnostics=diagnostics,
+            choice_entropy=entropy,
         )
 
     @staticmethod
@@ -563,6 +570,22 @@ class TokenSelector:
     ) -> tuple[int, int, float, int, float, float]:
         """:meth:`_cdf_select` plus the selected token's cumulative bracket.
 
+        See :meth:`_cdf_select_entropy`, which this wraps.
+
+        Returns:
+            ``(vocabulary index, rank, probability, num_candidates, cdf_lo, cdf_hi)``.
+        """
+        vocab_idx, rank, prob, count, lo, hi, _h = TokenSelector._cdf_select_entropy(
+            probs, u, num_candidates=num_candidates
+        )
+        return vocab_idx, rank, prob, count, lo, hi
+
+    @staticmethod
+    def _cdf_select_entropy(
+        probs: np.ndarray, u: float, num_candidates: int | None = None
+    ) -> tuple[int, int, float, int, float, float, float]:
+        """:meth:`_cdf_select_bracket` plus the choice entropy of ``probs``.
+
         The bracket ``[cdf_lo, cdf_hi)`` is the stretch of the cumulative
         distribution (candidates in descending probability) that belongs to
         the selected token: the token is the one whose bracket holds ``u``.
@@ -570,8 +593,17 @@ class TokenSelector:
         candidates carry the whole mass and the running sum may stop a few
         ulps short of it.
 
+        The choice entropy is ``-sum q ln q`` (nats) over the candidates,
+        the distribution the draw selects from. It is computed from the
+        sorted candidate probabilities this method already holds; only when
+        more candidates survive than the fast-path head holds does it read
+        the non-zero entries of ``probs`` once more, and then those entries
+        are the distribution itself. One candidate gives exactly 0.0. It
+        depends on ``probs`` alone, never on ``u``.
+
         Returns:
-            ``(vocabulary index, rank, probability, num_candidates, cdf_lo, cdf_hi)``.
+            ``(vocabulary index, rank, probability, num_candidates, cdf_lo,
+            cdf_hi, choice_entropy)``.
 
         Raises:
             TokenSelectionError: If no tokens have non-zero probability.
@@ -601,6 +633,14 @@ class TokenSelector:
                 if u < float(head_cdf[-1]):
                     rank = int(np.searchsorted(head_cdf, u, side="left"))
                     rank = min(rank, head_nonzero - 1)
+                    if num_candidates <= head_nonzero:
+                        # Every candidate is in the head already in hand.
+                        entropy = _choice_entropy(head_probs[:head_nonzero], num_candidates)
+                    elif num_candidates == n:
+                        # Every token survived: the whole array is the distribution.
+                        entropy = _choice_entropy(probs, num_candidates)
+                    else:
+                        entropy = _choice_entropy(probs[probs > 0], num_candidates)
                     return (
                         int(head_indices[rank]),
                         rank,
@@ -608,6 +648,7 @@ class TokenSelector:
                         num_candidates,
                         float(head_cdf[rank - 1]) if rank > 0 else 0.0,
                         1.0 if rank == num_candidates - 1 else float(head_cdf[rank]),
+                        entropy,
                     )
             # Fall through: selection lies beyond the head (rare tail
             # draw) — take the exact full-sort path below.
@@ -634,4 +675,22 @@ class TokenSelector:
         cdf_lo = float(cdf[rank - 1]) if rank > 0 else 0.0
         cdf_hi = 1.0 if rank == num_candidates - 1 else float(cdf[rank])
 
-        return vocab_idx, rank, prob, num_candidates, cdf_lo, cdf_hi
+        entropy = _choice_entropy(candidate_probs, num_candidates)
+        return vocab_idx, rank, prob, num_candidates, cdf_lo, cdf_hi, entropy
+
+
+def _choice_entropy(candidate_probs: np.ndarray, num_candidates: int) -> float:
+    """``-sum q ln q`` in nats over the candidates the draw selects from.
+
+    ``candidate_probs`` holds every candidate's probability (all > 0, summing
+    to 1 up to rounding: the selector has renormalised after each cut). One
+    candidate is 0.0 exactly; rounding can never push the value below 0.
+
+    It is computed in the probabilities' own precision: float32 on the
+    engine (about 7 significant digits, which is what the probabilities
+    themselves carry), float64 where the logits are float64. A float64 log
+    over a whole 152k vocabulary would cost about five times as much.
+    """
+    if num_candidates <= 1:
+        return 0.0
+    return max(0.0, -float(np.dot(candidate_probs, np.log(candidate_probs))))

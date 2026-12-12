@@ -11,7 +11,29 @@ the token is the one its uniform draw selects:
 
 ``token_index``, ``token_id``, ``timestamp_ns``, ``u_value``, ``cdf_lo``,
 ``cdf_hi``, ``token_rank``, ``token_prob``, ``temperature_used``,
-``min_p_used``, ``num_candidates``, ``entropy_is_fallback``
+``min_p_used``, ``num_candidates``, ``choice_entropy``, ``entropy_is_fallback``
+
+``choice_entropy`` is the effective choice entropy ``-sum q ln q`` in nats of
+the distribution the draw selected from (after temperature, min-p, top-k,
+top-p and renormalisation; 0.0 with one candidate), and ``exp`` of it is the
+effective number of choices. It differs from the record's
+``shannon_entropy``, the entropy of the model's distribution before the
+sampler acts, which the log does not carry. A fallback token has it too.
+
+and what the draw was made of: ``sample_mean`` and ``sample_count`` (the byte
+mean and the number of bytes the amplifier read; ``null`` on the server-draw
+path), ``entropy_device`` (the card or control that served, as the entropy
+server reported it) and ``keying`` (how a server control keyed the block:
+``seed``, ``reply`` or ``nonce``). The last two are ``null`` when the server
+reported nothing, and always on a fallback token.
+
+A byte-path token that was not a fallback also carries its raw reference:
+``ref_kind`` (asked), ``ref_applied`` (what drove ``u``), ``ref_mean`` and
+``ref_se`` (the numbers ``u = Phi((sample_mean - ref_mean) / ref_se)`` was
+computed with, so ``u`` can be recomputed from the row alone), ``z_frozen``
+and ``z_sliding`` (both, whichever drove the sampling; ``null`` where the
+server sent none), ``ref_fingerprint``, ``ref_window`` and ``ref_fill``. A
+fallback token's row carries none of these keys.
 
 The first token's row (``token_index`` 0) also carries ``entropy_source_used``
 and ``top_entries``: the candidates after temperature and truncation as
@@ -29,6 +51,12 @@ Two properties the readers rely on:
 * A request id that is reused (a retried request) starts its file again at
   token 0.
 
+One row is not a token: ``{"event": "freeze", "token_index": k, "frozen_ms":
+n}`` records that the reply was frozen between tokens ``k - 1`` and ``k``
+while interactive traffic had the engine, for ``n`` milliseconds (see
+:mod:`qr_sampler.engines.vllm.freeze`). It has an ``event`` key and no
+``token_id``; readers that index token rows skip it.
+
 A write failure disables the writer for that request and is logged once. It
 never raises: the caller is the engine worker, and an exception there would
 take the shared engine down.
@@ -38,6 +66,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 from pathlib import Path
@@ -115,8 +144,30 @@ def sober_row(token_index: int, record: TokenSamplingRecord) -> dict[str, Any]:
         "temperature_used": _num(record.temperature_used),
         "min_p_used": _num(record.min_p_used),
         "num_candidates": record.num_candidates,
+        "choice_entropy": _num(record.choice_entropy),
         "entropy_is_fallback": record.entropy_is_fallback,
+        # Exact, not rounded: with the draw size it is what u was computed from.
+        "sample_mean": (
+            None
+            if record.sample_mean is None or math.isnan(record.sample_mean)
+            else float(record.sample_mean)
+        ),
+        "sample_count": record.sample_count,
+        "entropy_device": record.entropy_device,
+        "keying": record.keying,
     }
+    if record.ref_kind is not None:
+        # Absent on a fallback token and on the server-draw path.
+        row["ref_kind"] = record.ref_kind
+        row["ref_applied"] = record.ref_applied
+        # Exact, not rounded: with sample_mean they are what u came from.
+        row["ref_mean"] = None if record.ref_mean is None else float(record.ref_mean)
+        row["ref_se"] = None if record.ref_se is None else float(record.ref_se)
+        row["z_frozen"] = None if record.z_frozen is None else float(record.z_frozen)
+        row["z_sliding"] = None if record.z_sliding is None else float(record.z_sliding)
+        row["ref_fingerprint"] = record.ref_fingerprint
+        row["ref_window"] = record.ref_window
+        row["ref_fill"] = record.ref_fill
     if record.conditioning is not None:
         # Present only on conditioned tokens, so a raw request's rows keep
         # their exact shape.
@@ -180,6 +231,23 @@ class TokenLogWriter:
                 handle.flush()
             except (OSError, ValueError, TypeError):
                 self._fail(f"could not write token {token_index}")
+
+    def write_event(self, row: dict[str, Any]) -> None:
+        """Write a row that is not a token (it carries an ``event`` key).
+
+        It goes after the rows written so far and before the next token's,
+        and is not counted as a token position.
+        """
+        with self._lock:
+            handle = self._file
+            if handle is None:
+                return
+            try:
+                line = json.dumps(row, separators=(",", ":"))
+                handle.write(line.encode("utf-8") + b"\n")
+                handle.flush()
+            except (OSError, ValueError, TypeError):
+                self._fail(f"could not write the {row.get('event')!r} row")
 
     def close(self) -> None:
         handle, self._file = self._file, None

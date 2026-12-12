@@ -50,7 +50,14 @@ import threading
 import time
 from typing import Any
 
-from qr_sampler.entropy.base import DrawMeta, EntropySource
+from qr_sampler.entropy.base import (
+    EMPTY_BYTE_META,
+    PLAIN_CONTEXT,
+    ByteMeta,
+    DrawContext,
+    DrawMeta,
+    EntropySource,
+)
 from qr_sampler.exceptions import EntropyUnavailableError
 from qr_sampler.telemetry.status_file import write_entropy_status
 
@@ -212,6 +219,43 @@ class FallbackEntropySource(EntropySource):
         return self._fetch_via(
             n, lambda: self._primary.get_random_bytes_with_ticket(n, ticket, **kwargs)
         )
+
+    def get_bytes(
+        self, n: int, ctx: DrawContext = PLAIN_CONTEXT, ticket: Any | None = None
+    ) -> tuple[bytes, ByteMeta]:
+        """Fetch for the draw *ctx* describes from the primary, falling back.
+
+        The draw context goes to the PRIMARY only. A primary that cannot
+        honour or confirm it (a seed, a card pin, a reference, conditioning)
+        raises :class:`EntropyUnavailableError`, and the fallback source
+        serves plain bytes with an empty :class:`ByteMeta`: the token is a
+        labelled fallback, exactly as for an unreachable primary.
+        """
+        box: list[ByteMeta] = []
+
+        def fetch() -> bytes:
+            data, meta = self._primary.get_bytes(n, ctx, ticket)
+            box.append(meta)
+            return data
+
+        data = self._fetch_via(n, fetch)
+        return data, (box[0] if box else EMPTY_BYTE_META)
+
+    def prefetch_bytes(
+        self, n: int, nonce: int | None = None, ctx: DrawContext = PLAIN_CONTEXT
+    ) -> Any | None:
+        """Delegate to the primary source. Never raises."""
+        try:
+            return self._primary.prefetch_bytes(n, nonce, ctx)
+        except Exception:
+            return None
+
+    def release_reply(self, ctx: DrawContext) -> bool:
+        """Delegate to the primary source (the one with a server). Never raises."""
+        try:
+            return self._primary.release_reply(ctx)
+        except Exception:
+            return False
 
     def get_draw(
         self, block_bytes: int, source_id: str, ticket: Any | None = None

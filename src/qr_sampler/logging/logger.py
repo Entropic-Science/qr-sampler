@@ -75,15 +75,18 @@ class SamplingLogger:
             # arguments before being discarded.
             if not logger.isEnabledFor(logging.INFO):
                 return
+            # ``entropy`` is the model's distribution before the sampler
+            # acts; ``choice_entropy`` the one the draw selected from.
             logger.info(
                 "token=%d rank=%d prob=%.4f u=%.6f temp=%.3f entropy=%.3f "
-                "source=%s%s fetch=%.2fms total=%.2fms",
+                "choice_entropy=%.3f source=%s%s fetch=%.2fms total=%.2fms",
                 record.token_id,
                 record.token_rank,
                 record.token_prob,
                 record.u_value,
                 record.temperature_used,
                 record.shannon_entropy,
+                record.choice_entropy if record.choice_entropy is not None else float("nan"),
                 record.entropy_source_used,
                 " [FALLBACK]" if record.entropy_is_fallback else "",
                 record.entropy_fetch_ms,
@@ -116,6 +119,7 @@ class SamplingLogger:
         fetch_times = [r.entropy_fetch_ms for r in self._records]
         total_times = [r.total_sampling_ms for r in self._records]
         fallback_count = sum(1 for r in self._records if r.entropy_is_fallback)
+        choice = [r.choice_entropy for r in self._records if r.choice_entropy is not None]
 
         n = len(self._records)
         return {
@@ -130,4 +134,5 @@ class SamplingLogger:
             "max_total_ms": max(total_times),
             "fallback_count": fallback_count,
             "fallback_rate": fallback_count / n,
+            "mean_choice_entropy": sum(choice) / len(choice) if choice else None,
         }
