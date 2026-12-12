@@ -822,6 +822,7 @@ For entropy sources that don't need a separate server, implement the `EntropySou
 from qr_sampler.entropy.base import EntropySource
 from qr_sampler.entropy.registry import register_entropy_source
 
+
 @register_entropy_source("my_source")
 class MyEntropySource(EntropySource):
     @property
@@ -878,7 +879,7 @@ from scipy import stats
 data = source.get_random_bytes(100_000)
 samples = np.frombuffer(data, dtype=np.uint8)
 
-stat, p_value = stats.kstest(samples / 255.0, 'uniform')
+stat, p_value = stats.kstest(samples / 255.0, "uniform")
 print(f"KS statistic: {stat:.6f}, p-value: {p_value:.6f}")
 # p-value should be > 0.05 for a good entropy source
 ```

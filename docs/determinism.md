@@ -654,21 +654,24 @@ class SeededPrngSource(EntropySource):
     def __init__(self, seed: int, initial_step: int = 0) -> None:
         self._seed = seed
         self._step = initial_step
-        self._lock = threading.Lock()   # ABC thread-safety contract
+        self._lock = threading.Lock()  # ABC thread-safety contract
 
     @property
-    def name(self) -> str: return "seeded_prng"
-    def is_available(self) -> bool: return True
+    def name(self) -> str:
+        return "seeded_prng"
+
+    def is_available(self) -> bool:
+        return True
 
     def get_random_bytes(self, n: int) -> bytes:
         with self._lock:
             step = self._step
             self._step += 1
-        gen = np.random.Generator(
-            np.random.Philox(key=self._seed, counter=[0, 0, 0, step]))
+        gen = np.random.Generator(np.random.Philox(key=self._seed, counter=[0, 0, 0, step]))
         return gen.bytes(n)
 
-    def close(self) -> None: pass
+    def close(self) -> None:
+        pass
 ```
 
 Notes:
