@@ -40,6 +40,15 @@ Payload contract (shape consumed by the OWUI-side readers):
 * ``gate``     — coherence-gate snapshot (``gate_open`` / ``gate_boost`` /
   ``coherence_valid``) when the writer has published one.
 * ``perf``     — the rolling per-stage sampling-cost aggregate, when present.
+* ``sampler_version`` / ``token_log_version`` — the installed qr-sampler and
+  the layout version of the token logs it writes
+  (:data:`~qr_sampler.logging.token_log.TOKEN_LOG_VERSION`). Always present:
+  they are facts about the code that answers, not about the status file.
+* ``entropy_server`` — ``{"api_level": int, "version": str}`` as the default
+  lane's entropy server reported them in its latest answer, or ``None`` before
+  its first answer since the engine started. ``version`` is ``""`` from a
+  server older than the field. With the two keys above this is what a client
+  records to say which sampler and which entropy server it ran against.
 * ``interactive_active`` — ``True`` while an interactive request is running
   or waiting and research yields to it, ``False`` when none is, ``None`` when
   the engine does not run the YieldingScheduler (no ``--scheduler-cls``) or
@@ -55,11 +64,13 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from qr_sampler.logging.token_log import TOKEN_LOG_VERSION
 from qr_sampler.telemetry.status_file import (
     read_entropy_status,
     read_freeze_status,
     read_perf_status,
 )
+from qr_sampler.version import __version__
 
 #: Path served by the middleware; everything else passes straight through.
 HEALTH_PATH = "/health/entropy"
@@ -90,6 +101,31 @@ def freeze_fields(now: float) -> dict[str, Any]:
     return {"interactive_active": active, "research_frozen": max(0, count) if active else 0}
 
 
+def component_fields(status: Any) -> dict[str, Any]:
+    """``sampler_version``, ``token_log_version`` and ``entropy_server``.
+
+    The first two are constants of the installed package. The server's level
+    and version come from the status file. A level of 0 with no version is
+    what the file holds before the default lane's server has answered, and
+    is reported as ``None``: not known. A server older than the draw context
+    looks the same, and for a client that needs the level the difference
+    does not matter.
+    """
+    server: dict[str, Any] | None = None
+    if isinstance(status, dict):
+        level = status.get("server_api_level")
+        version = status.get("server_version")
+        level = level if isinstance(level, int) and not isinstance(level, bool) else 0
+        version = version if isinstance(version, str) else ""
+        if level or version:
+            server = {"api_level": level, "version": version}
+    return {
+        "sampler_version": __version__,
+        "token_log_version": TOKEN_LOG_VERSION,
+        "entropy_server": server,
+    }
+
+
 def build_entropy_health_payload(now: float | None = None) -> dict[str, Any]:
     """Compose the ``/health/entropy`` JSON body from the status files.
 
@@ -103,7 +139,7 @@ def build_entropy_health_payload(now: float | None = None) -> dict[str, Any]:
 
     status = read_entropy_status()
     perf = read_perf_status()
-    freeze = freeze_fields(now)
+    freeze = {**freeze_fields(now), **component_fields(status)}
 
     if not isinstance(status, dict):
         return {

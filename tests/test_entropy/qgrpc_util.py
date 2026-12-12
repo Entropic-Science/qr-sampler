@@ -186,9 +186,11 @@ class FakeEntropyServer:
         honour_seed: bool = True,
         honour_pin: bool = True,
         keying_override: str | None = None,
+        server_version: str = "9.9.9",
     ) -> None:
         self.device_id = device_id
         self.api_level = api_level
+        self.server_version = server_version
         self.honour_seed = honour_seed
         self.honour_pin = honour_pin
         self.keying_override = keying_override
@@ -203,7 +205,9 @@ class FakeEntropyServer:
         self.requests.append(req)
         if req.end_of_reply:
             return EntropyResponse(
-                sequence_id=req.sequence_id, api_level=self.api_level
+                sequence_id=req.sequence_id,
+                api_level=self.api_level,
+                server_version=self.server_version,
             ).SerializeToString()
         keying = ""
         device = self.device_id
@@ -226,6 +230,7 @@ class FakeEntropyServer:
             device_id=device,
             api_level=self.api_level,
             keying=keying,
+            server_version=self.server_version,
         ).SerializeToString()
 
     def unary_handle(self) -> Any:

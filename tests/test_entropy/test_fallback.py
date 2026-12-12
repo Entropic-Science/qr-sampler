@@ -240,6 +240,43 @@ class TestStatusPublishing:
         assert data["fallback_count"] == 0
         assert data["currently_degraded"] is False
 
+    def test_the_servers_level_and_version_are_published_once_it_has_answered(
+        self, status_path
+    ) -> None:
+        """The server is known only after its first answer, which is no state
+        transition: the status is written again when what it said changes."""
+
+        class _Served(_FixedBytesSource):
+            server_api_level = 0
+            server_version = ""
+
+        primary = _Served(0xAA)
+        source = FallbackEntropySource(primary, _FixedBytesSource(0xBB))
+        source.enable_status_publishing()
+        first = status_file.read_entropy_status()
+        assert (first["server_api_level"], first["server_version"]) == (0, "")
+
+        primary.server_api_level, primary.server_version = 2, "1.1.0"  # it answered
+        source.get_random_bytes(4)
+        heard = status_file.read_entropy_status()
+        assert (heard["server_api_level"], heard["server_version"]) == (2, "1.1.0")
+
+        # Nothing new: the file is left alone (no write per token).
+        status_path.unlink()
+        source.get_random_bytes(4)
+        assert not status_path.exists()
+
+        primary.server_version = "1.2.0"  # the server was replaced under the engine
+        source.get_random_bytes(4)
+        assert status_file.read_entropy_status()["server_version"] == "1.2.0"
+
+    def test_a_primary_without_a_server_publishes_none(self, status_path) -> None:
+        source = FallbackEntropySource(_FixedBytesSource(0xAA), _FixedBytesSource(0xBB))
+        source.enable_status_publishing()
+        source.get_random_bytes(4)
+        data = status_file.read_entropy_status()
+        assert (data["server_api_level"], data["server_version"]) == (0, "")
+
     def test_fallback_writes_degraded_state(self, status_path) -> None:
         primary = _AlwaysFailSource()
         fallback = _FixedBytesSource(0xBB)

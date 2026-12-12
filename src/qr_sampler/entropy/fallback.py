@@ -128,6 +128,11 @@ class FallbackEntropySource(EntropySource):
         # (always-healthy) state.
         self._publish_status: bool = False
         self._last_status_write_monotonic: float = 0.0
+        # What the primary's entropy server said of itself when the status
+        # was last published: (api_level, version). The server is known only
+        # after its first answer, which is no state transition, so a change
+        # here is published too (:meth:`_server_identity`).
+        self._published_server: tuple[int, str] = (0, "")
 
     @property
     def name(self) -> str:
@@ -350,7 +355,9 @@ class FallbackEntropySource(EntropySource):
                 self._currently_degraded = False
             self._last_source_used = self._primary.name
             self._tls_last_source.name = self._primary.name
-            if recovered:
+            if recovered or (
+                self._publish_status and self._server_identity() != self._published_server
+            ):
                 self._write_status(force=True)
             return data
         except EntropyUnavailableError as exc:
@@ -438,6 +445,18 @@ class FallbackEntropySource(EntropySource):
         self._publish_status = True
         self._write_status(force=True)
 
+    def _server_identity(self) -> tuple[int, str]:
+        """``(api_level, version)`` of the primary's entropy server, as last heard.
+
+        ``(0, "")`` for a primary without a server and before the first answer.
+        """
+        level = getattr(self._primary, "server_api_level", 0)
+        version = getattr(self._primary, "server_version", "")
+        return (
+            level if isinstance(level, int) and not isinstance(level, bool) else 0,
+            version if isinstance(version, str) else "",
+        )
+
     def _write_status(self, *, force: bool) -> None:
         """Publish current state to the cross-process status file.
 
@@ -457,6 +476,7 @@ class FallbackEntropySource(EntropySource):
         ):
             return
         self._last_status_write_monotonic = now
+        self._published_server = self._server_identity()
         write_entropy_status(
             {
                 "primary_name": self._primary.name,
@@ -464,6 +484,8 @@ class FallbackEntropySource(EntropySource):
                 "last_source_used": self._last_source_used,
                 "fallback_count": self._fallback_count,
                 "currently_degraded": self._currently_degraded or self._draw_degraded,
+                "server_api_level": self._published_server[0],
+                "server_version": self._published_server[1],
             }
         )
 
