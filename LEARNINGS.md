@@ -136,8 +136,9 @@ than discovering renames in production tracebacks.
   discarding them; the freeze waits for them instead, so the token log keeps
   one row per token.
 - With several steps out, vLLM issues a step or two past a reply's last token
-  and drops what they sample. The logits processor has sampled them all the
-  same.
+  and ignores what comes back for them (seen on the real scheduler, stepped
+  without a model). On an engine the worker would run those steps, logits
+  processor included; that was not observed.
 - A contract test that reads source strings is cheap and catches a renamed
   call. It does not catch a changed call signature or a changed base class:
   the old tests passed 25 of 26 on 0.24.0 while the scheduler could not take
