@@ -164,6 +164,21 @@ Look for this line in the server logs to confirm the plugin is active:
 VLLMAdapter initialized: vocab_size=..., default_entropy_source=..., preinit_sources=..., amplifier=..., temperature=...
 ```
 
+### Supported vLLM versions
+
+| Part | vLLM | Checked by |
+|------|------|------------|
+| The sampler (`VLLMAdapter`, a V1 logits processor) | 0.24.0, the release it runs on in production | `tests/test_engines/test_vllm_lp_abi.py` |
+| The freeze of research replies (`YieldingScheduler`, off unless `--scheduler-cls` names it) | 0.24.x only | `tests/test_engines/test_vllm_scheduler.py`, `tests/test_engines/test_vllm_scheduler_real.py` |
+
+The scheduler extends vLLM's own scheduler class, which is not a public
+interface and changes between releases. It refuses to start on a vLLM that
+lacks an internal it uses and logs a warning on any release line other than
+0.24. These tests run against the installed vLLM and skip where there is none
+(CI installs none), so run them in the engine's environment before the first
+start and after every vLLM upgrade:
+[deployments/qr-server/README.md](deployments/qr-server/README.md#interactive-first-the-freeze-of-research-replies).
+
 ### Apple Silicon (macOS)
 
 qr-sampler works on Apple Silicon via [vllm-metal](https://github.com/vllm-project/vllm-metal), a community-maintained vLLM plugin under the official `vllm-project` GitHub org. It uses MLX under the hood but exposes the same vLLM API and plugin system — same entry points, same endpoints, same `curl` commands. Use MLX-format models from the [mlx-community](https://huggingface.co/mlx-community) collection.
@@ -662,7 +677,10 @@ One line is not a token: a reply frozen between two tokens by the engine's
 YieldingScheduler gets, when it comes back, the line
 `{"event": "freeze", "token_index": k, "frozen_ms": n}` (frozen before token
 `k`, for `n` milliseconds). It has `event` and no `token_id`; a reader of token
-lines skips it.
+lines skips it. With pipeline parallelism this line is not yet written safely,
+as
+[deployments/qr-server/README.md](deployments/qr-server/README.md#interactive-first-the-freeze-of-research-replies)
+explains.
 
 The reference fields are on every row of a byte-path token. A fallback token's
 row, and a row on the server-draw path, has none of them.

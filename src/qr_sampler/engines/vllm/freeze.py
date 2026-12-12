@@ -58,6 +58,11 @@ from typing import Any
 logger = logging.getLogger("qr_sampler")
 
 FREEZE_DIR_ENV = "QR_FREEZE_DIR"
+
+#: The scheduler classes whose freezes the logits processor honours. The flag
+#: names the first; the second is what it builds on an engine that schedules
+#: asynchronously (:mod:`qr_sampler.engines.vllm.scheduler`).
+SCHEDULER_CLASS_NAMES: frozenset[str] = frozenset({"YieldingScheduler", "YieldingAsyncScheduler"})
 _DEFAULT_DIRNAME = "qr_sampler_freeze"
 
 #: Seconds between two sweeps of the parked states for abandoned ones.
@@ -86,7 +91,8 @@ class FreezeMark:
         request_id: The request's ``qr_request_id``.
         count: How many times the request has been frozen (1 for the first).
         frozen_at: Wall-clock time (``time.time()``) of the latest freeze.
-        token_index: Tokens the reply had emitted when it was frozen.
+        token_index: Index of the first token after the freeze: the tokens
+            the reply had emitted, with those of the steps still in flight.
         thawed_at: Wall-clock time the scheduler let it back in, or ``None``
             while it is still frozen.
     """
@@ -296,6 +302,7 @@ class ParkedReplies:
 
 __all__ = [
     "FREEZE_DIR_ENV",
+    "SCHEDULER_CLASS_NAMES",
     "FreezeMark",
     "FreezeWriter",
     "ParkedReplies",

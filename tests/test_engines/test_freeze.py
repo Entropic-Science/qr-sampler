@@ -76,6 +76,8 @@ class TestEnabled:
         ("scheduler_cls", "enabled"),
         [
             ("qr_sampler.engines.vllm.scheduler.YieldingScheduler", True),
+            # What the flag builds on an engine that schedules asynchronously.
+            ("qr_sampler.engines.vllm.scheduler.YieldingAsyncScheduler", True),
             ("vllm.v1.core.sched.scheduler.Scheduler", False),
             (None, False),
         ],

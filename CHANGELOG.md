@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — the freeze scheduler supports vLLM 0.24.x
+
+#### 2026-12-12
+
+- `YieldingScheduler` was written against vLLM 0.17.0 and did not run on
+  0.24.0: the engine calls `schedule(throttle_prefills)` with an argument the
+  override did not take. It is ported, and 0.24.x is the only supported line.
+  It refuses to start on a vLLM that lacks an internal it uses and logs a
+  warning on another release line.
+- The flag still names `YieldingScheduler`, which on an engine that schedules
+  asynchronously (vLLM's default) now builds on vLLM's `AsyncScheduler`, the
+  class vLLM would have used, instead of the synchronous `Scheduler`.
+- Research is also withheld in vLLM's second waiting queue
+  (`skipped_waiting`), and an interactive request waiting there (for a
+  grammar, for example) holds research back.
+- A frozen reply is let back in only after every step issued before its freeze
+  has returned. The tokens of those steps are kept, as after a preemption by
+  vLLM itself. Without the wait, an interactive request aborted at once
+  brought the reply back while tokens were still on their way, and vLLM
+  rebuilt it from a token list that lacked them. `research_frozen` can
+  therefore stay above zero for a few steps after `interactive_active` has
+  gone back to `false`; more than 30 seconds of that is logged as
+  `scheduler.return_late`.
+- The `token_index` of a freeze record counts the tokens of steps in flight.
+- New test file `tests/test_engines/test_vllm_scheduler_real.py` steps vLLM's
+  real scheduler (no model, no GPU). It and the contract tests skip where vLLM
+  is not installed: run both in the engine's environment before turning the
+  flag on.
+- With pipeline parallelism every worker's logits processor writes the freeze
+  row to the reply's token log, and those that do not sample write it over the
+  first token's row. This change does not fix that: leave the flag off for
+  runs whose token logs are analysed (deployments/qr-server/README.md).
+
+### Fixed — the test suite no longer writes the engine's status files
+
+#### 2026-12-12
+
+- Every test now gets `QR_ENTROPY_STATUS_FILE`, `QR_SAMPLER_PERF_FILE`,
+  `QR_SAMPLER_FREEZE_FILE` and `QR_FREEZE_DIR` inside its own temp folder.
+  Unset, they are fixed paths under the system's temp folder, the ones a live
+  engine on the same machine uses: a test run on the qr-server box replaced
+  the engine's status file with a fake source's.
+
 ### Added — effective choice entropy per token
 
 #### 2026-12-11
@@ -37,7 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `QR_SCHEDULER_ARGS`, empty by default). While an interactive request is
   running or waiting it preempts every running research request and admits no
   new one; they continue when it has finished. Without the flag nothing
-  changes. Checked against vLLM 0.17.0: confirm the box's version first.
+  changes. Written against vLLM 0.17.0 and since ported: see the entry of
+  2026-12-12 for the supported version.
 - A frozen reply keeps its sampler state (HVH-Drift averages, token log, reply
   id, card): the scheduler records each freeze in `QR_FREEZE_DIR` and the
   logits processor parks the state until the request is added again. Its token
