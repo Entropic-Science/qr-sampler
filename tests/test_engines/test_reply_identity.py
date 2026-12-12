@@ -522,7 +522,10 @@ class TestRecordAndLogRow:
             adapter.update_state(MockBatchUpdate(removed=[0]))
         finally:
             adapter.close()
-        rows = [json.loads(line) for line in (tmp_path / "logged.jsonl").read_text().splitlines()]
+        header, *rows = [
+            json.loads(line) for line in (tmp_path / "logged.jsonl").read_text().splitlines()
+        ]
+        assert header["event"] == "header" and header["entropy_source"] == "quantum_grpc"
         assert rows[0]["entropy_device"] == "dragonfly-0"
         assert rows[0]["keying"] is None
         assert rows[0]["sample_count"] == 4800

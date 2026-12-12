@@ -762,11 +762,24 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
         with contextlib.suppress(Exception):
             state.pipeline.entropy_source.release_reply(state.reply_ctx)
 
-    def _open_token_log(self, req_idx: int, extra_args: dict[str, Any]) -> TokenLogWriter | None:
+    def _open_token_log(
+        self, req_idx: int, extra_args: dict[str, Any], entropy_source: str
+    ) -> TokenLogWriter | None:
         """The request's token log writer, or ``None`` when it asked for none.
+
+        The writer touches no file until it is given a token row. Every
+        pipeline rank runs this for every request and only one rank samples,
+        so a writer that opened its file here would let the ranks that never
+        sample truncate the log of the one that does.
 
         Never raises: a request that asks for a log the server cannot write
         still generates, without one, and the reason is logged.
+
+        Args:
+            req_idx: Batch index, for the log messages.
+            extra_args: The request's ``extra_args``.
+            entropy_source: The source the request was routed to, written to
+                the log's header.
         """
         try:
             wanted, request_id = parse_log_args(extra_args)
@@ -788,7 +801,7 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
                 extra={"event": "token_log.unavailable", "req_idx": req_idx},
             )
             return None
-        return TokenLogWriter(log_path(directory, request_id))
+        return TokenLogWriter(log_path(directory, request_id), entropy_source=entropy_source)
 
     @staticmethod
     def _reply_context(
@@ -829,7 +842,7 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
 
         The state keeps everything a reply needs to continue as if nothing had
         happened: the strategy instance (HVH-Drift's running averages), the
-        open token log and the reply id. Its outstanding prefetch is
+        token log writer and the reply id. Its outstanding prefetch is
         cancelled (the bytes of the next token are measured when it is
         sampled) and its ``end_of_reply`` is not sent, so the reply keeps its
         card.
@@ -861,7 +874,13 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
         return True
 
     def _record_freeze(self, req_idx: int, state: _RequestState, output_tok_ids: Any) -> None:
-        """At a re-add, write the freeze the request has come back from, if any."""
+        """At a re-add, note the freeze the request has come back from, if any.
+
+        The row is handed to the request's token log, which writes it just
+        before the next token row. Only the rank that samples ever writes
+        one, so the other ranks, which are told of the re-add as well, leave
+        the file alone.
+        """
         if self._parked is None or state.request_id is None:
             return
         mark = self._parked.freeze_to_record(state.request_id)
@@ -1134,7 +1153,9 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
                 reply_ctx=self._reply_context(req_config, extra_args, entropy_override),
                 request_id=request_id,
             )
-            state.token_log = self._open_token_log(req_idx, extra_args)
+            state.token_log = self._open_token_log(
+                req_idx, extra_args, req_config.entropy_source_type
+            )
             self._request_states[req_idx] = state
             # A frozen request whose state could not be parked (it left the
             # batch before the freeze) is rebuilt, but its freeze is written.
@@ -1613,12 +1634,18 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
     def close(self) -> None:
         """Release all resources held by the adapter.
 
-        Shuts down the row worker pool and closes every pre-initialised
-        pipeline. Safe to call multiple times.
+        Shuts down the row worker pool, closes the token logs of the
+        requests still in the batch (a row that was waiting for the next
+        token is written) and closes every pre-initialised pipeline. Safe to
+        call multiple times.
         """
         if self._row_executor is not None:
             self._row_executor.shutdown(wait=False)
             self._row_executor = None
+        for live in self._request_states.values():
+            token_log = getattr(live, "token_log", None)
+            if token_log is not None:
+                token_log.close()
         if self._parked is not None:
             for parked in self._parked.drain():
                 self._drop_state_ticket(parked)

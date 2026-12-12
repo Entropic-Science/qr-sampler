@@ -10,19 +10,24 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
 
+from qr_sampler import __version__
 from qr_sampler.config import QRSamplerConfig, resolve_config, validate_extra_args
 from qr_sampler.config.log_args import LOG_ARG_KEYS, TokenLogArgError, parse_log_args
 from qr_sampler.engines.vllm.adapter import VLLMAdapter, _RequestState
 from qr_sampler.exceptions import ConfigValidationError
 from qr_sampler.logging.token_log import (
     CANDIDATE_MASS,
+    HEADER_EVENT,
     LOG_DIR_ENV,
+    TOKEN_LOG_VERSION,
     TokenLogWriter,
+    header_row,
     log_path,
     sober_row,
     token_log_dir,
@@ -86,8 +91,14 @@ def _record(**over: Any) -> TokenSamplingRecord:
     return TokenSamplingRecord(**base)
 
 
-def _rows(path: Path) -> list[dict[str, Any]]:
+def _lines(path: Path) -> list[dict[str, Any]]:
+    """Every line of a log: the header, the token rows and the event rows."""
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _rows(path: Path) -> list[dict[str, Any]]:
+    """The token rows of a log, as a reader takes them: every event row passed over."""
+    return [line for line in _lines(path) if "event" not in line]
 
 
 # ── arguments ────────────────────────────────────────────────────────────────
@@ -257,13 +268,31 @@ class TestRows:
         assert row["cdf_lo"] <= row["u_value"] <= row["cdf_hi"]
         assert json.loads(json.dumps(row))["u_value"] == lo + 1e-16
 
-    def test_only_the_first_row_carries_candidates_and_the_source(self) -> None:
+    def test_only_the_first_row_carries_candidates(self) -> None:
         entries = ((7, 0.6), (2, 0.3), (9, 0.1))
         first = sober_row(0, _record(top_entries=entries))
         assert first["top_entries"] == [[7, 0.6], [2, 0.3], [9, 0.1]]
-        assert first["entropy_source_used"] == "quantum_grpc"
         later = sober_row(1, _record(top_entries=entries))
-        assert "top_entries" not in later and "entropy_source_used" not in later
+        assert "top_entries" not in later
+
+    def test_no_row_names_the_source(self) -> None:
+        """The source is a fact of the request and is in the header, once.
+
+        Version 1 put ``entropy_source_used`` on the first token's row only,
+        which a reader of every row saw as a value that was null from the
+        second token on.
+        """
+        for index in (0, 1):
+            assert "entropy_source_used" not in sober_row(index, _record())
+
+    def test_the_header_names_the_layout_the_sampler_and_the_source(self) -> None:
+        assert header_row("qbert_prng_uniform") == {
+            "event": HEADER_EVENT,
+            "log_version": TOKEN_LOG_VERSION,
+            "sampler_version": __version__,
+            "entropy_source": "qbert_prng_uniform",
+        }
+        assert TOKEN_LOG_VERSION == 2 and __version__
 
     def test_a_row_carries_its_raw_reference(self) -> None:
         row = sober_row(
@@ -343,13 +372,159 @@ class TestWriter:
     def test_rows_are_on_disk_as_they_are_written(self, tmp_path: Path) -> None:
         path = log_path(tmp_path, REQUEST_ID)
         assert path.name == "run_ab12__qrng__card:0007.jsonl".replace(":", ":")
-        writer = TokenLogWriter(path)
+        writer = TokenLogWriter(path, entropy_source="quantum_grpc")
         writer.write(0, _record(token_id=1))
         writer.write(1, _record(token_id=2))
         # readable before close: the harness reads right after the stream ends
         assert [r["token_id"] for r in _rows(path)] == [1, 2]
         writer.close()
         assert [r["token_index"] for r in _rows(path)] == [0, 1]
+        # The header is the first line, and it is written once.
+        lines = _lines(path)
+        assert lines[0] == header_row("quantum_grpc")
+        assert [line.get("event") for line in lines] == [HEADER_EVENT, None, None]
+
+    def test_a_writer_that_is_given_no_token_touches_nothing(self, tmp_path: Path) -> None:
+        """What keeps the pipeline ranks that never sample out of the file."""
+        path = tmp_path / "logs" / "a.jsonl"
+        writer = TokenLogWriter(path)
+        writer.write_event({"event": "freeze", "token_index": 0, "frozen_ms": 5})
+        writer.close()
+        assert not path.exists() and not path.parent.exists()
+
+    def test_a_second_writer_leaves_the_log_alone_until_it_samples(self, tmp_path: Path) -> None:
+        path = tmp_path / "a.jsonl"
+        sampling = TokenLogWriter(path)
+        for index in range(3):
+            sampling.write(index, _record(token_id=index))
+        before = path.read_bytes()
+        idle = TokenLogWriter(path)  # another rank's writer for the same request
+        idle.write_event({"event": "freeze", "token_index": 3, "frozen_ms": 5})
+        idle.close()
+        assert path.read_bytes() == before
+        sampling.write(3, _record(token_id=3))
+        sampling.close()
+        assert [r["token_id"] for r in _rows(path)] == [0, 1, 2, 3]
+
+    def test_a_request_added_again_continues_its_log(self, tmp_path: Path) -> None:
+        """A preemption drops the writer; the next one carries on where it stopped."""
+        path = tmp_path / "a.jsonl"
+        first = TokenLogWriter(path, entropy_source="quantum_grpc")
+        for index in range(3):
+            first.write(index, _record(token_id=10 + index))
+        first.close()
+        head = path.read_bytes()
+
+        second = TokenLogWriter(path, entropy_source="quantum_grpc")
+        second.write(3, _record(token_id=13))
+        assert path.read_bytes().startswith(head)
+        second.write(4, _record(token_id=14))
+        second.write(3, _record(token_id=23))  # a rewind works on the rows it found, too
+        second.close()
+        lines = _lines(path)
+        assert [line.get("event") for line in lines] == [HEADER_EVENT, None, None, None, None]
+        assert [(r["token_index"], r["token_id"]) for r in _rows(path)] == [
+            (0, 10),
+            (1, 11),
+            (2, 12),
+            (3, 23),
+        ]
+        assert second.rows_written == 4
+
+    def test_a_request_added_again_resamples_a_position_it_already_logged(
+        self, tmp_path: Path
+    ) -> None:
+        """Rows of steps that were in flight at the preemption are replaced."""
+        path = tmp_path / "a.jsonl"
+        first = TokenLogWriter(path)
+        for index in range(5):
+            first.write(index, _record(token_id=index))
+        first.close()
+        second = TokenLogWriter(path)
+        second.write(3, _record(token_id=33))  # the reply came back with three tokens
+        second.close()
+        assert [r["token_id"] for r in _rows(path)] == [0, 1, 2, 33]
+
+    def test_continuing_cuts_a_half_written_last_line(self, tmp_path: Path) -> None:
+        path = tmp_path / "a.jsonl"
+        first = TokenLogWriter(path)
+        first.write(0, _record(token_id=1))
+        first.write(1, _record(token_id=2))
+        first.close()
+        with path.open("ab") as handle:
+            handle.write(b'{"token_index":2,"token_')  # the engine died mid-row
+        second = TokenLogWriter(path)
+        second.write(2, _record(token_id=3))
+        second.close()
+        assert [r["token_id"] for r in _rows(path)] == [1, 2, 3]
+
+    def test_continuing_a_log_that_is_not_there_stops_without_raising(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        path = tmp_path / "a.jsonl"
+        writer = TokenLogWriter(path)
+        writer.write(4, _record())  # no file holds positions 0 to 3
+        writer.write(5, _record())
+        writer.close()
+        assert not path.exists() and writer.rows_written == 0
+        assert "not logged" in caplog.text
+
+    def test_continuing_past_the_rows_that_are_there_stops_and_keeps_them(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        path = tmp_path / "a.jsonl"
+        first = TokenLogWriter(path)
+        first.write(0, _record(token_id=1))
+        first.write(1, _record(token_id=2))
+        first.close()
+        second = TokenLogWriter(path)
+        second.write(5, _record())  # positions 2 to 4 are in no file
+        second.close()
+        assert [r["token_id"] for r in _rows(path)] == [1, 2]
+        assert "not logged" in caplog.text
+
+    def test_an_event_is_written_just_before_the_next_token(self, tmp_path: Path) -> None:
+        path = tmp_path / "a.jsonl"
+        writer = TokenLogWriter(path)
+        writer.write(0, _record())
+        writer.write(1, _record())
+        freeze = {"event": "freeze", "token_index": 2, "frozen_ms": 40}
+        writer.write_event(freeze)
+        assert len(_lines(path)) == 3  # not yet: it waits for the token
+        writer.write(2, _record())
+        writer.close()
+        lines = _lines(path)
+        assert lines[3] == freeze and lines[4]["token_index"] == 2
+        assert [r["token_index"] for r in _rows(path)] == [0, 1, 2]
+
+    def test_an_event_of_a_continued_log_lands_after_the_rows_that_stay(
+        self, tmp_path: Path
+    ) -> None:
+        """A frozen request whose state was rebuilt: the freeze row is not lost
+        and not written over a token."""
+        path = tmp_path / "a.jsonl"
+        first = TokenLogWriter(path)
+        for index in range(4):
+            first.write(index, _record(token_id=index))
+        first.close()
+        second = TokenLogWriter(path)
+        freeze = {"event": "freeze", "token_index": 3, "frozen_ms": 40}
+        second.write_event(freeze)
+        second.write(3, _record(token_id=33))
+        second.close()
+        lines = _lines(path)
+        assert [line.get("token_id") for line in lines] == [None, 0, 1, 2, None, 33]
+        assert lines[4] == freeze
+
+    def test_an_event_after_the_last_token_is_written_at_close(self, tmp_path: Path) -> None:
+        path = tmp_path / "a.jsonl"
+        writer = TokenLogWriter(path)
+        writer.write(0, _record())
+        freeze = {"event": "freeze", "token_index": 1, "frozen_ms": 40}
+        writer.write_event(freeze)
+        writer.close()
+        writer.close()  # idempotent
+        assert _lines(path)[-1] == freeze and len(_lines(path)) == 3
 
     def test_a_position_sampled_twice_keeps_the_later_sample(self, tmp_path: Path) -> None:
         path = tmp_path / "a.jsonl"
@@ -374,6 +549,7 @@ class TestWriter:
         second.write(0, _record(token_id=42))
         second.close()
         assert [r["token_id"] for r in _rows(path)] == [42]
+        assert len(_lines(path)) == 2  # one header, one row
 
     def test_a_gap_stops_the_log_without_raising(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -466,12 +642,17 @@ class TestAdapter:
             # float32 probabilities: the running sum is exact to about 1e-7
             assert row["cdf_hi"] - row["cdf_lo"] == pytest.approx(row["token_prob"], abs=1e-6)
         first, rest = rows[0], rows[1:]
-        assert first["entropy_source_used"]
+        # The header names the source the request was routed to.
+        header = _lines(log_path(tmp_path, REQUEST_ID))[0]
+        assert header == header_row("seeded_prng")
         assert sum(p for _, p in first["top_entries"]) >= CANDIDATE_MASS
         assert first["token_id"] in {token for token, _ in first["top_entries"]}
         assert all("top_entries" not in row for row in rest)
         # twenty tokens fit in a few kilobytes
         assert log_path(tmp_path, REQUEST_ID).stat().st_size < 20 * 550 + 2000
+        # Wall-clock time, in nanoseconds since the epoch (not a monotonic counter).
+        now = time.time_ns()
+        assert all(now - 600 * 10**9 < row["timestamp_ns"] <= now for row in rows)
 
     def test_a_row_discarded_during_prefill_is_replaced(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -508,6 +689,60 @@ class TestAdapter:
         rows = _rows(tmp_path / "discard.jsonl")
         assert [r["token_index"] for r in rows] == [0, 1]
         assert [r["token_id"] for r in rows] == output
+
+    def test_a_preempted_request_keeps_its_rows(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """vLLM removes a preempted request and adds it again with its tokens.
+
+        The adapter cannot tell the removal from the end of the request, so it
+        closes the log; the request's next writer continues the file. Before,
+        the re-add emptied it and the next row then stopped the log for good.
+        """
+        monkeypatch.setenv(LOG_DIR_ENV, str(tmp_path))
+        monkeypatch.setenv("QR_FREEZE_DIR", "")  # no freeze: a plain preemption
+        adapter = _make_adapter()
+        params = MockSamplingParams(
+            extra_args={
+                "qr_preset": "deterministic_prng",
+                "qr_seed": SEED,
+                "qr_token_log": True,
+                "qr_request_id": "preempted",
+            }
+        )
+
+        def add(output: list[int]) -> None:
+            adapter.update_state(
+                MockBatchUpdate(
+                    added=[
+                        MockAddedRequest(req_index=0, sampling_params=params, output_tok_ids=output)
+                    ]
+                )
+            )
+
+        try:
+            output: list[int] = []
+            add(output)
+            for step in range(6):
+                logits = _logits(step)
+                adapter.apply(logits)
+                output.append(_selected(logits[0]))
+            adapter.update_state(MockBatchUpdate(removed=[0]))  # preempted
+            path = tmp_path / "preempted.jsonl"
+            before = path.read_bytes()
+            add(output)  # resumed, six tokens kept
+            assert path.read_bytes() == before  # the re-add alone changes nothing
+            for step in range(6, 10):
+                logits = _logits(step)
+                adapter.apply(logits)
+                output.append(_selected(logits[0]))
+            adapter.update_state(MockBatchUpdate(removed=[0]))
+        finally:
+            adapter.close()
+        rows = _rows(path)
+        assert [r["token_index"] for r in rows] == list(range(10))
+        assert [r["token_id"] for r in rows] == output
+        assert path.read_bytes().startswith(before)
 
     def test_no_directory_means_no_file_and_no_failure(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

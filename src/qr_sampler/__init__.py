@@ -9,13 +9,6 @@ the EngineAdapter plugin system.
 
 from __future__ import annotations
 
-try:
-    from importlib.metadata import PackageNotFoundError, version
-
-    __version__ = version("qr-sampler")
-except PackageNotFoundError:
-    __version__ = "0.0.0"
-
 from qr_sampler.config import (
     BUILTIN_PRESETS,
     QRSamplerConfig,
@@ -33,6 +26,7 @@ from qr_sampler.exceptions import (
     SignalAmplificationError,
     TokenSelectionError,
 )
+from qr_sampler.version import __version__
 
 __all__ = [
     "BUILTIN_PRESETS",

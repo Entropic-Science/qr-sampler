@@ -65,6 +65,7 @@ def _remove(adapter: VLLMAdapter, idx: int = 0) -> None:
 
 
 def _rows(path: Path) -> list[dict[str, Any]]:
+    """Every line of a token log: the header, the token rows and the freeze rows."""
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
@@ -153,14 +154,15 @@ class TestParkAndRestore:
         assert [c.reply_id for c in fake.released] == ["arm/q/7"]
 
         rows = _rows(tmp_path / "logs" / "arm__q__7.jsonl")
-        assert [r.get("token_index") for r in rows] == [0, 1, 2, 3, 3, 4]
-        freeze_row = rows[3]
+        assert rows[0]["event"] == "header"
+        assert [r.get("token_index") for r in rows[1:]] == [0, 1, 2, 3, 3, 4]
+        freeze_row = rows[4]
         assert set(freeze_row) == {"event", "token_index", "frozen_ms"}
         assert freeze_row["event"] == "freeze"
         assert freeze_row["token_index"] == 3
         assert isinstance(freeze_row["frozen_ms"], int)
         assert freeze_row["frozen_ms"] >= 0
-        assert all("event" not in r for i, r in enumerate(rows) if i != 3)
+        assert all("event" not in r for i, r in enumerate(rows) if i not in (0, 4))
 
     def test_a_kv_preemption_after_the_freeze_is_not_a_freeze(self, registry: Path) -> None:
         adapter, fake = _freezing_adapter(registry)
@@ -270,13 +272,101 @@ class TestParkAndRestore:
         monkeypatch.setenv("QR_TOKEN_LOG_DIR", str(tmp_path / "logs"))
         adapter, _ = _freezing_adapter(registry)
         try:
-            output = [1, 1]
+            output: list[int] = []
+            _add(adapter, output, **_RESEARCH)
+            first = adapter._request_states[0]
+            for _ in range(2):
+                _step(adapter)
+                output.append(1)
+            _remove(adapter)  # before the scheduler has recorded the freeze
+            assert len(adapter._parked or ()) == 0
             FreezeWriter(registry).frozen("arm/q/7", 2)
             _add(adapter, output, **_RESEARCH)
+            assert adapter._request_states[0] is not first
+            _step(adapter)
+            output.append(1)
         finally:
             adapter.close()
         rows = _rows(tmp_path / "logs" / "arm__q__7.jsonl")
-        assert rows == [{"event": "freeze", "token_index": 2, "frozen_ms": rows[0]["frozen_ms"]}]
+        # The rebuilt state continues the file: the two rows stay, the freeze
+        # is written once, before the token that follows it.
+        assert [r.get("event") for r in rows] == ["header", None, None, "freeze", None]
+        assert [r.get("token_index") for r in rows[1:]] == [0, 1, 2, 2]
+        assert rows[3] == {"event": "freeze", "token_index": 2, "frozen_ms": rows[3]["frozen_ms"]}
+
+    def test_a_rank_that_never_samples_leaves_the_log_alone(
+        self, registry: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Pipeline parallelism: every rank has a logits processor and is told
+        of every add and removal; only the last one samples.
+
+        Before, every rank opened the file. On the return from a freeze the
+        ranks that never sampled wrote the freeze row at the start of it, over
+        the first token's row.
+        """
+        monkeypatch.setenv("QR_TOKEN_LOG_DIR", str(tmp_path / "logs"))
+        writer = FreezeWriter(registry)
+        sampling, _ = _freezing_adapter(registry)
+        idle, _ = _freezing_adapter(registry)
+        path = tmp_path / "logs" / "arm__q__7.jsonl"
+        try:
+            output: list[int] = []
+            _add(idle, output, **_RESEARCH)
+            assert not path.exists()  # being told of a request opens nothing
+            _add(sampling, output, **_RESEARCH)
+            for _ in range(3):
+                _step(sampling)
+                output.append(7)
+            before = path.read_bytes()
+
+            writer.frozen("arm/q/7", len(output))
+            _remove(idle)
+            _remove(sampling)
+            writer.thawed("arm/q/7")
+            _add(idle, output, **_RESEARCH)
+            _add(sampling, output, **_RESEARCH)
+            assert path.read_bytes() == before
+            _step(sampling)
+            output.append(7)
+            _remove(idle)
+            _remove(sampling)
+        finally:
+            sampling.close()
+            idle.close()
+
+        assert path.read_bytes().startswith(before)
+        rows = _rows(path)
+        assert [r.get("event") for r in rows] == ["header", None, None, None, "freeze", None]
+        assert [r.get("token_index") for r in rows[1:]] == [0, 1, 2, 3, 3]
+
+    def test_a_preempted_request_on_two_ranks_keeps_its_rows(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A plain preemption (no freeze) with a rank that never samples."""
+        monkeypatch.setenv("QR_TOKEN_LOG_DIR", str(tmp_path / "logs"))
+        sampling, _ = _freezing_adapter(tmp_path / "unused")
+        idle, _ = _freezing_adapter(tmp_path / "unused")
+        path = tmp_path / "logs" / "arm__q__7.jsonl"
+        try:
+            output: list[int] = []
+            for adapter in (idle, sampling):
+                _add(adapter, output, **_RESEARCH)
+            for _ in range(4):
+                _step(sampling)
+                output.append(7)
+            for adapter in (idle, sampling):
+                _remove(adapter)
+            for adapter in (idle, sampling):
+                _add(adapter, output, **_RESEARCH)
+            for _ in range(2):
+                _step(sampling)
+                output.append(7)
+        finally:
+            sampling.close()
+            idle.close()
+        rows = _rows(path)
+        assert [r.get("token_index") for r in rows[1:]] == [0, 1, 2, 3, 4, 5]
+        assert [r.get("event") for r in rows] == ["header", *[None] * 6]
 
     def test_records_older_than_the_adapter_are_ignored(self, registry: Path) -> None:
         writer = FreezeWriter(registry)

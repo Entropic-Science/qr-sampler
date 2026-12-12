@@ -1252,8 +1252,8 @@ class TestRawReference:
             qr_request_id="ok",
             qr_token_log=True,
         )
-        (fallback_row,) = [json.loads(x) for x in (tmp_path / "fb.jsonl").read_text().splitlines()]
-        (row,) = [json.loads(x) for x in (tmp_path / "ok.jsonl").read_text().splitlines()]
+        _, fallback_row = [json.loads(x) for x in (tmp_path / "fb.jsonl").read_text().splitlines()]
+        _, row = [json.loads(x) for x in (tmp_path / "ok.jsonl").read_text().splitlines()]
         assert fallback_row["entropy_is_fallback"]
         assert not {k for k in fallback_row if k.startswith(("ref_", "z_"))}
         assert row["ref_kind"] == "frozen" and row["ref_fingerprint"] == "f0" * 32
@@ -1282,9 +1282,11 @@ class TestChoiceEntropy:
 
     @staticmethod
     def _rows(path: Any) -> list[dict[str, Any]]:
+        """The token rows of a log (the header and other event rows passed over)."""
         import json
 
-        return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+        lines = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+        return [line for line in lines if "event" not in line]
 
     def _run(self, adapter: VLLMAdapter, extra: dict[str, Any]) -> None:
         params = MockSamplingParams(extra_args=extra)
