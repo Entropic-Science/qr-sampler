@@ -63,7 +63,7 @@ class ZScoreMeanAmplifier(SignalAmplifier):
     over thousands of samples, producing a detectable shift in u.
 
     Example with 20,480 bytes and +0.003 mean shift per byte:
-        M ~ 127.56, SEM ~ 0.5143, z ~ 0.12, u ~ 0.548
+        M ~ 127.56, SEM ~ 0.5164, z ~ 0.12, u ~ 0.546
     """
 
     def __init__(self, config: QRSamplerConfig) -> None:

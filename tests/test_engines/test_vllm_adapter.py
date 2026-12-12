@@ -1189,7 +1189,9 @@ class TestRawReference:
         # ideal asks the server for nothing: the request is what it was.
         assert source.contexts[0].reference == ""
         assert record.ref_kind == "ideal" and record.ref_applied == "ideal"
-        sem = (255.0 / math.sqrt(12.0)) / math.sqrt(4800)
+        # The standard deviation of one uniform byte, not of a continuous
+        # uniform on [0, 255] (255 / sqrt(12), which the amplifier used before).
+        sem = math.sqrt((256**2 - 1) / 12) / math.sqrt(4800)
         assert record.ref_mean == 127.5 and record.ref_se == sem
         assert record.u_value == _phi((_REF_MEAN - 127.5) / sem)
         # The server's statistic of the raw read is still kept.

@@ -7,10 +7,12 @@ and invalid key detection.
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Any
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from qr_sampler.config import (
@@ -20,6 +22,7 @@ from qr_sampler.config import (
     resolve_config,
     validate_extra_args,
 )
+from qr_sampler.config.model import UNIFORM_BYTE_STD
 from qr_sampler.exceptions import ConfigValidationError
 
 # ---------------------------------------------------------------------------
@@ -46,7 +49,20 @@ class TestDefaults:
         assert default_config.signal_amplifier_type == "zscore_mean"
         assert default_config.sample_count == 4800  # the standard draw: 800 AES blocks
         assert default_config.population_mean == 127.5
-        assert default_config.population_std == pytest.approx(73.61215932167728)
+        assert default_config.population_std == UNIFORM_BYTE_STD
+
+    def test_the_null_hypothesis_is_one_uniform_byte(self, default_config: QRSamplerConfig) -> None:
+        """The default mean and deviation are those of the 256 byte values.
+
+        Until 2026-12 the deviation was 255 / sqrt(12) = 73.612, that of a
+        continuous uniform on [0, 255]. It is 0.39% too small, so every z was
+        0.39% too large and u was not uniform under uniform bytes.
+        """
+        values = np.arange(256, dtype=np.float64)
+        assert default_config.population_mean == float(values.mean())
+        assert default_config.population_std == pytest.approx(float(values.std()), rel=1e-15)
+        assert math.sqrt((256**2 - 1) / 12) == UNIFORM_BYTE_STD
+        assert pytest.approx(255 / math.sqrt(12), rel=1e-3) != UNIFORM_BYTE_STD
         assert default_config.uniform_clamp_epsilon == 1e-10
 
     def test_temperature_defaults(self, default_config: QRSamplerConfig) -> None:

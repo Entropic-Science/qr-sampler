@@ -710,7 +710,7 @@ Environment-only settings (read outside the config model):
 | `QR_DRAW_BLOCK_BYTES` | `qr_draw_block_bytes` | `0` | Raw block size for server-integrated draws (`0` = server default) |
 | `QR_SAMPLE_COUNT` | `qr_sample_count` | `4800` | Entropy bytes fetched per token (800 AES blocks at the default discard) |
 | `QR_POPULATION_MEAN` | `qr_population_mean` | `127.5` | Null-hypothesis mean for byte values |
-| `QR_POPULATION_STD` | `qr_population_std` | `73.612...` | Population std for uniform [0, 255] |
+| `QR_POPULATION_STD` | `qr_population_std` | `73.90027063549903` | Null-hypothesis standard deviation of one uniform byte, `sqrt((256^2 - 1) / 12)`. Until December 2026 the default was `255 / sqrt(12)` = 73.612, which made every `z` 0.39% too large |
 | `QR_CONDITIONING_MODE` | `qr_conditioning_mode` | `raw` | `raw` serves the device's measured bytes; `aes128` has the entropy server encrypt its raw read with AES-128 block by block and serve only the head of each output block (uniform bytes). gRPC sources and byte-path amplifiers only |
 | `QR_CONDITIONING_KEY` | `qr_conditioning_key` | `00000000000000000000000000000000` | `aes128`: the public 128-bit key, 32 hexadecimal characters |
 | `QR_CONDITIONING_DISCARD_BITS` | `qr_conditioning_discard_bits` | `80` | `aes128`: bits discarded from each 128-bit output block, one of 64, 72, ..., 120 (at least half) |

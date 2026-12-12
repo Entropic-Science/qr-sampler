@@ -17,6 +17,7 @@ from qr_sampler.amplification.registry import AmplifierRegistry
 from qr_sampler.amplification.zscore import ZScoreMeanAmplifier
 from qr_sampler.amplification.zscore_thought import ZScoreThoughtAmplifier
 from qr_sampler.config import QRSamplerConfig
+from qr_sampler.config.model import UNIFORM_BYTE_STD
 from qr_sampler.exceptions import SignalAmplificationError
 
 _DIAGNOSTIC_KEYS = {"sample_mean", "z_score", "sem", "ref_mean", "sample_count"}
@@ -73,7 +74,7 @@ class TestZScoreThoughtPerTokenBehavior:
         """SEM should equal population_std / sqrt(N)."""
         raw = bytes([100] * 256)
         result = amplifier.amplify(raw)
-        expected_sem = 73.61215932167728 / math.sqrt(256)
+        expected_sem = UNIFORM_BYTE_STD / math.sqrt(256)
         assert abs(result.diagnostics["sem"] - expected_sem) < 1e-10
 
     def test_diagnostics_key_set_is_exact(self, amplifier: ZScoreThoughtAmplifier) -> None:
@@ -271,7 +272,7 @@ class TestThoughtAggregate:
         amplifier.begin_thought()
         amplifier.amplify(bytes([128] * 128))
         amplifier.amplify(bytes([128] * 128))
-        expected_sem = 73.61215932167728 / math.sqrt(256)
+        expected_sem = UNIFORM_BYTE_STD / math.sqrt(256)
         assert abs(amplifier.thought_aggregate()["sem"] - expected_sem) < 1e-10
 
     def test_begin_thought_resets_accumulator(self, amplifier: ZScoreThoughtAmplifier) -> None:

@@ -26,7 +26,7 @@ from qr_sampler.amplification.zscore_thought import ZScoreThoughtAmplifier
 from qr_sampler.config import QRSamplerConfig, resolve_config
 from qr_sampler.exceptions import ConfigValidationError, SignalAmplificationError
 
-_IDEAL_STD = 255.0 / math.sqrt(12.0)
+_IDEAL_STD = math.sqrt((256**2 - 1) / 12)  # one uniform byte
 
 
 def _config(**kwargs: Any) -> QRSamplerConfig:
@@ -190,6 +190,24 @@ class TestReferenceField:
         }
         with pytest.raises(ConfigValidationError, match=match):
             _config(**kwargs)
+
+    @pytest.mark.parametrize("reference", ["frozen", "sliding"])
+    def test_a_client_may_pin_the_default_deviation_with_a_reference(self, reference: str) -> None:
+        """A harness pins ``qr_population_std`` on every arm, the raw ones too.
+
+        The digits a client sends are the default's own, so the request is the
+        default and a server reference still replaces the baseline alone. The
+        former default is another baseline and is refused.
+        """
+        base = _config(entropy_source_type="quantum_grpc")
+        pinned = resolve_config(
+            base, {"qr_reference": reference, "qr_population_std": 73.90027063549903}
+        )
+        assert pinned.reference == reference
+        with pytest.raises(ConfigValidationError, match="population_std"):
+            resolve_config(
+                base, {"qr_reference": reference, "qr_population_std": 73.61215932167728}
+            )
 
     def test_per_request_key(self) -> None:
         base = _config(entropy_source_type="quantum_grpc")

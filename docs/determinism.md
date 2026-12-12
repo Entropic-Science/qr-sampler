@@ -249,7 +249,7 @@ determinism dies today.
   (`pipeline.py:178-181`).
 - Note `mock_uniform` is also *distributionally* wrong as a PRNG control: it emits
   clipped N(127.5, 40) bytes, while the z-score amplifier's default population
-  parameters (127.5, 73.612 = 255/√12) assume uniform bytes. A proper PRNG lane
+  parameters (127.5, 73.900 = √(65535/12)) assume uniform bytes. A proper PRNG lane
   wants uniform bytes (§6, T1).
 - The only injection hooks are constructor seams (`SamplingPipeline(entropy_source=…)`,
   `QthoughtRoller(entropy_source=…)`) that the vLLM adapter never uses.
@@ -676,10 +676,12 @@ class SeededPrngSource(EntropySource):
 
 Notes:
 - Uniform bytes match the amplifier's default population parameters
-  (`population_mean=127.5`, `population_std=255/√12≈73.6122`). (Footnote: the
-  exact discrete-uniform σ is √(65535/12)≈73.90; the 0.4 % delta scales every z
-  identically and is shared with the QRNG lanes' assumption — do not "fix" it in
-  this preset; consistency with existing lanes matters more.)
+  (`population_mean=127.5`, `population_std=√(65535/12)≈73.9003`, the standard
+  deviation of one uniform byte). Until December 2026 the default was
+  `255/√12≈73.6122`, the value of a continuous uniform on [0, 255]: 0.39 % too
+  small, so every z was 0.39 % too large in every lane alike. A replay of a
+  request recorded before the change reproduces its tokens only with
+  `qr_population_std=73.61215932167728` sent explicitly.
 - Philox raw streams are algorithmically fixed; `Generator.bytes` is stable in
   practice and numpy is envelope-pinned regardless. Use the 4×64-bit counter's
   high word for the step so each token has 2^128 blocks of headroom — no overlap

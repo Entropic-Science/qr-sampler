@@ -46,7 +46,7 @@ class SeededPrngSource(EntropySource):
     evaluated twice, which a consumed-order counter cannot.
 
     Uniform bytes match the z-score amplifier's default population
-    parameters (``population_mean=127.5``, ``population_std=255/sqrt(12)``)
+    parameters (``population_mean=127.5``, ``population_std=sqrt((256**2 - 1) / 12)``)
     — the same assumption the QRNG lanes make, so the deterministic lane
     is a like-for-like control arm.
 
