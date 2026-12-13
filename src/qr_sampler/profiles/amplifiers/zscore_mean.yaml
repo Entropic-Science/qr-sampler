@@ -30,7 +30,7 @@ description: |
     QR_SIGNAL_AMPLIFIER_TYPE=zscore_mean    (this is the default)
     QR_SAMPLE_COUNT=4800                    (bytes per token, default)
     QR_POPULATION_MEAN=127.5               (null hypothesis mean)
-    QR_POPULATION_STD=73.61215932...       (std of Uniform[0, 255])
+    QR_POPULATION_STD=73.90027063...       (std of one uniform byte)
 
 amplifier_class: "qr_sampler.amplification.zscore:ZScoreMeanAmplifier"
 input_assumptions: "Uniform byte distribution (each byte i.i.d. Uniform[0, 255])"

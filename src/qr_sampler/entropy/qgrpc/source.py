@@ -433,6 +433,11 @@ class QuantumGrpcSource(EntropySource):
         """The ``api_level`` the server reported in its latest answer (0 = none)."""
         return int(self._transport.api_level)
 
+    @property
+    def server_version(self) -> str:
+        """The package version the server named in its latest answer (``""`` = none)."""
+        return str(self._transport.server_version)
+
     def release_reply(self, ctx: DrawContext) -> bool:
         """Send one ``end_of_reply`` for *ctx*'s reply, best effort.
 

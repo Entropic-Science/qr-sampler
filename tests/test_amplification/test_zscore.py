@@ -10,6 +10,7 @@ from qr_sampler.amplification.base import AmplificationResult, SignalAmplifier
 from qr_sampler.amplification.registry import AmplifierRegistry
 from qr_sampler.amplification.zscore import ZScoreMeanAmplifier
 from qr_sampler.config import QRSamplerConfig
+from qr_sampler.config.model import UNIFORM_BYTE_STD
 from qr_sampler.entropy.mock import MockUniformSource
 from qr_sampler.exceptions import SignalAmplificationError
 
@@ -65,7 +66,7 @@ class TestZScoreMeanAmplifier:
         """SEM should equal population_std / sqrt(N)."""
         raw = bytes([100] * 256)
         result = amplifier.amplify(raw)
-        expected_sem = 73.61215932167728 / math.sqrt(256)
+        expected_sem = UNIFORM_BYTE_STD / math.sqrt(256)
         assert abs(result.diagnostics["sem"] - expected_sem) < 1e-10
 
     def test_diagnostics_keys(self, amplifier: ZScoreMeanAmplifier) -> None:

@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — the token log, the amplifier's constant and what the engine says of itself
+
+#### 2026-12-13
+
+- **`population_std` defaults to 73.90027063549903**, the standard deviation of
+  one uniform byte, `sqrt((256^2 - 1) / 12)` (`UNIFORM_BYTE_STD` in
+  `config/model.py`). It was `255 / sqrt(12)` = 73.612, the value of a
+  continuous uniform on [0, 255]. Every `z` was therefore 0.39% too large and
+  `u` was slightly too often near 0 and 1, in every lane alike: on AES-conditioned
+  bytes the standard deviation of `z` measured 1.004. **This changes the tokens
+  of every request that does not send `qr_population_std`**, seeded replays
+  included. To reproduce a request recorded before the change, send
+  `qr_population_std: 73.61215932167728`. A request with a `frozen` or
+  `sliding` reference is not affected (its standard error comes from the
+  entropy server).
+- **Token log, layout version 2.** The first line of a file is a header,
+  `{"event": "header", "log_version": 2, "sampler_version": ..., "entropy_source": ...}`.
+  `entropy_source` is the source the request was routed to; it replaces
+  `entropy_source_used`, which was on the first token's line only and is gone.
+  `timestamp_ns` is wall-clock time; it was a monotonic counter although the
+  record's documentation said otherwise (`TokenSamplingRecord.timestamp_ns` is
+  corrected with it). A reader that skips every line with an `event` field, as
+  the README has always asked, reads the token lines unchanged.
+- **A preempted request keeps its token log.** vLLM removes a preempted request
+  and adds it again; the re-add used to empty the file, and the next token then
+  stopped the log because its position did not follow. A writer now opens its
+  file at its first token line: position 0 starts the file, a later position
+  continues the one that is there.
+- **Only the worker that samples writes a token log.** With pipeline
+  parallelism every worker has a logits processor and each opened every
+  request's file; on the return from a freeze the workers that never sample
+  wrote the freeze line at the start of it, over the first token's line. A
+  writer that is given no token line now touches nothing, and a freeze line is
+  written with the token line that follows it. The freeze
+  (`--scheduler-cls ...YieldingScheduler`) no longer damages token logs.
+- **`GET /health/entropy` names what is installed**: `sampler_version`,
+  `token_log_version` and `entropy_server` (`api_level` and `version` as the
+  entropy server reported them). `EntropyResponse` has a new field 18,
+  `server_version`; `ByteMeta.server_version` and
+  `QuantumGrpcSource.server_version` carry it. A server older than the field
+  sends none and nothing else changes.
+- `VLLMAdapter.close()` closes the token logs of the requests still in the
+  batch.
+
 ### Changed — the freeze scheduler supports vLLM 0.24.x
 
 #### 2026-12-12

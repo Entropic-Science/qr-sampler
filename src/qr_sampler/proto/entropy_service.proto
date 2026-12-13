@@ -50,4 +50,5 @@ message EntropyResponse {
   uint32 ref_window_draws        = 15;  // the configured W
   uint32 ref_window_fill         = 16;  // draws in the window for this draw
   uint64 ref_window_bytes        = 17;
+  string server_version          = 18;  // the server's package version, e.g. "1.1.0"; "" from an older server
 }

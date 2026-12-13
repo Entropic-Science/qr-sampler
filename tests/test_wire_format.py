@@ -767,6 +767,9 @@ _PROTOC_BYTES: dict[str, str] = {
         "61626162616261626162616261626162616261627880208001ff1f8801838080808020"
     ),
     "response_end_of_reply": "10632802",
+    # Field 18, ``server_version`` (protoc 33.5, Qbert0G's generated classes).
+    "response_versioned": "0a04000102031007220b647261676f6e666c792d312802920105312e312e30",
+    "response_end_of_reply_versioned": "10632802920105312e312e30",
 }
 
 _PROTOC_MESSAGES: dict[str, EntropyRequest | EntropyResponse] = {
@@ -807,11 +810,21 @@ _PROTOC_MESSAGES: dict[str, EntropyRequest | EntropyResponse] = {
         ref_window_bytes=2**40 + 3,
     ),
     "response_end_of_reply": EntropyResponse(sequence_id=99, api_level=2),
+    "response_versioned": EntropyResponse(
+        data=bytes(range(4)),
+        sequence_id=7,
+        device_id="dragonfly-1",
+        api_level=2,
+        server_version="1.1.0",
+    ),
+    "response_end_of_reply_versioned": EntropyResponse(
+        sequence_id=99, api_level=2, server_version="1.1.0"
+    ),
 }
 
 
 class TestDrawContextAgainstProtoc:
-    """Request fields 3-10 and response fields 5-17 encode and decode exactly
+    """Request fields 3-10 and response fields 5-18 encode and decode exactly
     as protoc-generated code does."""
 
     @pytest.mark.parametrize("name", sorted(_PROTOC_BYTES))
@@ -854,6 +867,7 @@ class TestDrawContextAgainstProtoc:
         resp = EntropyResponse.FromString(b"\x0a\x02\xaa\xbb\x22\x03dev")
         assert resp.data == b"\xaa\xbb" and resp.device_id == "dev"
         assert resp.api_level == 0 and resp.keying == "" and resp.ref_applied == ""
+        assert resp.server_version == ""
 
     def test_encode_request_with_context(self) -> None:
         from qr_sampler.entropy.base import DrawContext
@@ -890,3 +904,11 @@ class TestDrawContextAgainstProtoc:
         assert meta.ref_window_draws == 4096 and meta.ref_window_fill == 4095
         assert meta.ref_window_bytes == 2**40 + 3
         assert meta.generation_timestamp_ns == 1765432100123456789
+        assert meta.server_version == ""  # the full vector predates field 18
+
+    def test_byte_meta_names_the_servers_version(self) -> None:
+        from qr_sampler.entropy.qgrpc.transport import byte_meta_of
+
+        msg = EntropyResponse.FromString(bytes.fromhex(_PROTOC_BYTES["response_versioned"]))
+        meta = byte_meta_of(msg)
+        assert (meta.api_level, meta.server_version) == (2, "1.1.0")

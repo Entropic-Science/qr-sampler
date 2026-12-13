@@ -195,6 +195,8 @@ class EntropyResponse:
         ref_window_draws: The configured window W (field 15, uint32).
         ref_window_fill: Draws in the window for this draw (field 16, uint32).
         ref_window_bytes: Bytes in the window for this draw (field 17, uint64).
+        server_version: The server's package version; ``""`` from an older
+            server (field 18, string).
     """
 
     data: bytes = field(default_factory=bytes)
@@ -214,6 +216,7 @@ class EntropyResponse:
     ref_window_draws: int = 0
     ref_window_fill: int = 0
     ref_window_bytes: int = 0
+    server_version: str = ""
 
     _SPEC: ClassVar[_Spec] = (
         ("data", 1, "bytes"),
@@ -233,6 +236,7 @@ class EntropyResponse:
         ("ref_window_draws", 15, "uint"),
         ("ref_window_fill", 16, "uint"),
         ("ref_window_bytes", 17, "uint"),
+        ("server_version", 18, "str"),
     )
 
     def SerializeToString(self) -> bytes:  # noqa: N802

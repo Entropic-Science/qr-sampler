@@ -1189,7 +1189,9 @@ class TestRawReference:
         # ideal asks the server for nothing: the request is what it was.
         assert source.contexts[0].reference == ""
         assert record.ref_kind == "ideal" and record.ref_applied == "ideal"
-        sem = (255.0 / math.sqrt(12.0)) / math.sqrt(4800)
+        # The standard deviation of one uniform byte, not of a continuous
+        # uniform on [0, 255] (255 / sqrt(12), which the amplifier used before).
+        sem = math.sqrt((256**2 - 1) / 12) / math.sqrt(4800)
         assert record.ref_mean == 127.5 and record.ref_se == sem
         assert record.u_value == _phi((_REF_MEAN - 127.5) / sem)
         # The server's statistic of the raw read is still kept.
@@ -1250,8 +1252,8 @@ class TestRawReference:
             qr_request_id="ok",
             qr_token_log=True,
         )
-        (fallback_row,) = [json.loads(x) for x in (tmp_path / "fb.jsonl").read_text().splitlines()]
-        (row,) = [json.loads(x) for x in (tmp_path / "ok.jsonl").read_text().splitlines()]
+        _, fallback_row = [json.loads(x) for x in (tmp_path / "fb.jsonl").read_text().splitlines()]
+        _, row = [json.loads(x) for x in (tmp_path / "ok.jsonl").read_text().splitlines()]
         assert fallback_row["entropy_is_fallback"]
         assert not {k for k in fallback_row if k.startswith(("ref_", "z_"))}
         assert row["ref_kind"] == "frozen" and row["ref_fingerprint"] == "f0" * 32
@@ -1280,9 +1282,11 @@ class TestChoiceEntropy:
 
     @staticmethod
     def _rows(path: Any) -> list[dict[str, Any]]:
+        """The token rows of a log (the header and other event rows passed over)."""
         import json
 
-        return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+        lines = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+        return [line for line in lines if "event" not in line]
 
     def _run(self, adapter: VLLMAdapter, extra: dict[str, Any]) -> None:
         params = MockSamplingParams(extra_args=extra)

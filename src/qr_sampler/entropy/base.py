@@ -89,7 +89,7 @@ PLAIN_CONTEXT = DrawContext()
 
 @dataclass(frozen=True, slots=True)
 class ByteMeta:
-    """What came back with a byte fetch (``EntropyResponse`` fields 3-17).
+    """What came back with a byte fetch (``EntropyResponse`` fields 3-18).
 
     Empty (all defaults) for a source that has no server, and for a token
     the local fallback source served.
@@ -112,6 +112,8 @@ class ByteMeta:
         ref_window_draws: The configured window W.
         ref_window_fill: Draws in the window for this draw.
         ref_window_bytes: Bytes in the window for this draw.
+        server_version: The server's package version; ``""`` when it sent
+            none (a server older than the field, or no server).
     """
 
     device_id: str = ""
@@ -129,6 +131,7 @@ class ByteMeta:
     ref_window_draws: int = 0
     ref_window_fill: int = 0
     ref_window_bytes: int = 0
+    server_version: str = ""
 
 
 #: The metadata of a fetch that reported nothing.

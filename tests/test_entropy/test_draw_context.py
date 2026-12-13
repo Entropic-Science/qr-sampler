@@ -401,8 +401,11 @@ class TestEndOfReply:
         server = FakeEntropyServer()
         source = make(server)
         try:
-            source.get_bytes(8, DrawContext(reply_id="r-9", request_class="research"))
+            assert (source.server_api_level, source.server_version) == (0, "")  # not heard yet
+            _, meta = source.get_bytes(8, DrawContext(reply_id="r-9", request_class="research"))
             assert source.server_api_level == 2
+            # The server names its version with every answer; the source keeps the latest.
+            assert source.server_version == meta.server_version == "9.9.9"
             assert source.release_reply(DrawContext(reply_id="r-9")) is True
             assert _wait_for(lambda: any(r.end_of_reply for r in server.requests))
             # The stream keeps serving after the empty answer.

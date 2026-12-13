@@ -432,6 +432,10 @@ class SamplingPipeline:
             array, ``record`` for diagnostics, and ``next_ticket``.
         """
         t_start_ns = time.perf_counter_ns()
+        # The record's timestamp is wall-clock time (a reader bins tokens of
+        # several requests, engine runs and machines by it); the durations
+        # below come from the monotonic counter.
+        t_wall_ns = time.time_ns()
 
         # Resolve per-request overrides.
         active_config = config if config is not None else self._config
@@ -665,7 +669,7 @@ class SamplingPipeline:
         # for non-HVH strategies and pre-Step-2 selectors that omit min_p_used.
         temp_diag = temp_result.diagnostics
         record = TokenSamplingRecord(
-            timestamp_ns=t_start_ns,
+            timestamp_ns=t_wall_ns,
             entropy_fetch_ms=entropy_fetch_ms,
             total_sampling_ms=total_sampling_ms,
             entropy_source_used=entropy_source_name,

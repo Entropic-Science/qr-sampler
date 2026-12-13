@@ -224,6 +224,54 @@ class TestSharedFileCrossTalk:
         assert payload["sampler"]["currently_degraded"] is False
 
 
+class TestComponentFields:
+    """What a client records to say which sampler and entropy server it ran against."""
+
+    def test_the_samplers_own_versions_need_no_status_file(self, status_path: Any) -> None:
+        import qr_sampler
+        from qr_sampler.logging.token_log import TOKEN_LOG_VERSION
+
+        payload = build_entropy_health_payload()
+        assert payload["rpc_ok"] is None  # no status yet
+        assert payload["sampler_version"] == qr_sampler.__version__ != ""
+        assert payload["token_log_version"] == TOKEN_LOG_VERSION
+        assert payload["entropy_server"] is None
+
+    def test_the_server_is_unknown_until_it_has_answered(self, status_path: Any) -> None:
+        _write_status(
+            status_path,
+            {"primary_name": "quantum_grpc", "server_api_level": 0, "server_version": ""},
+        )
+        assert build_entropy_health_payload()["entropy_server"] is None
+
+    def test_the_servers_level_and_version(self, status_path: Any) -> None:
+        _write_status(
+            status_path,
+            {"primary_name": "quantum_grpc", "server_api_level": 2, "server_version": "1.1.0"},
+        )
+        payload = build_entropy_health_payload()
+        assert payload["entropy_server"] == {"api_level": 2, "version": "1.1.0"}
+
+    def test_a_server_older_than_the_version_field(self, status_path: Any) -> None:
+        _write_status(status_path, {"primary_name": "quantum_grpc", "server_api_level": 2})
+        payload = build_entropy_health_payload()
+        assert payload["entropy_server"] == {"api_level": 2, "version": ""}
+
+    def test_a_status_file_with_wrong_types_is_not_believed(self, status_path: Any) -> None:
+        _write_status(status_path, {"server_api_level": "2", "server_version": 7})
+        assert build_entropy_health_payload()["entropy_server"] is None
+
+    def test_what_the_wrapper_publishes_is_what_health_reports(self, status_path: Any) -> None:
+        class _Served(_FixedBytesSource):
+            server_api_level = 2
+            server_version = "1.1.0"
+
+        source = FallbackEntropySource(_Served("quantum_grpc"), _FixedBytesSource("system"))
+        source.enable_status_publishing()
+        payload = build_entropy_health_payload()
+        assert payload["entropy_server"] == {"api_level": 2, "version": "1.1.0"}
+
+
 class TestFreezeFields:
     """``interactive_active`` and ``research_frozen`` (spec 7.5)."""
 

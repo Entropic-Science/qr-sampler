@@ -509,15 +509,14 @@ interactive request that moment is long past. After one that is aborted at
 once, `research_frozen` stays above zero for a few steps while
 `interactive_active` is already `false`.
 
-**The token log of a frozen reply is not yet safe under pipeline parallelism.**
-Each of the four workers runs its own logits processor, and each opens the
-reply's token log when the request is added. On the return from a freeze every one of
-them writes the freeze row, and the three that never sample write it at the
-start of the file, over the first token's row. This was read from vLLM 0.24.0
-(`update_state` runs on every rank) and reproduced with two logits processors
-on one file; it has not been observed on the box. Until the log is written by
-the sampling rank alone, leave the flag off for any run whose token logs are
-analysed.
+**The token log under pipeline parallelism.** Each of the four workers runs its
+own logits processor, and each is told when a request is added, removed or
+comes back from a freeze (vLLM 0.24.0 runs `update_state` on every rank). Only
+the last worker samples. A token log is opened by its first token row and a
+freeze row is written with the token row that follows it, so the three workers
+that never sample never open the file. A frozen reply's log is the one the
+sampling worker wrote, with the freeze row before the first token after the
+freeze.
 
 What a freeze keeps:
 
@@ -525,7 +524,7 @@ What a freeze keeps:
   has a `qr_request_id` in `QR_FREEZE_DIR` (default `/tmp/qr_sampler_freeze`,
   one small file per frozen request, deleted when the request finishes). When
   vLLM removes the frozen request from the batch, the logits processor parks
-  its state (the HVH-Drift averages, the open token log, the reply id) instead
+  its state (the HVH-Drift averages, the token log writer, the reply id) instead
   of dropping it, and restores it when the request is added again. The
   scheduler and the logits processor run in different processes on this box
   (pipeline parallelism), which is why the record is a file. A request without
@@ -561,6 +560,15 @@ comparison Pipe's no-silent-PRNG banner (`fallback_count` +
 `sampler.currently_degraded`/`age_s`). A 404 from this path means the flag or
 the installed qr-sampler is missing — probes then fail *open* ("unknown": no
 false banner, but no banner on a real degrade either).
+
+The route also says what is installed, so that a client can record what it ran
+against and refuse what it cannot read: `sampler_version` (the installed
+qr-sampler), `token_log_version` (the layout of the token logs it writes) and
+`entropy_server`, `{"api_level": 2, "version": "1.1.0"}` as Qbert0G named
+itself in its latest answer to the default lane. `entropy_server` is `null`
+until that lane has drawn once since the engine started, and `version` is empty
+for a Qbert0G older than the field. The evals harness reads the three at
+readiness and stores them with the run.
 
 ## Honest degradation — the cross-process status file
 

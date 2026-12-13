@@ -62,6 +62,13 @@ DETERMINISTIC_LANE_STATEFUL_WARN_STRATEGIES: frozenset[str] = frozenset(
     {"hvh_drift", "ring_buffer_ar"}
 )
 
+#: Mean and standard deviation of one byte drawn uniformly from 0..255: the
+#: null hypothesis of the z-score amplifiers. The deviation is that of the
+#: discrete distribution, ``sqrt((256**2 - 1) / 12)``. Written as a literal so
+#: a client that pins it per request sends the same digits.
+UNIFORM_BYTE_MEAN: float = 127.5
+UNIFORM_BYTE_STD: float = 73.90027063549903
+
 #: Builtin entropy sources that are not a gRPC entropy server and so
 #: cannot apply server-side conditioning. A named instance is always
 #: gRPC-backed; third-party sources are checked when the request runs.
@@ -412,13 +419,17 @@ class QRSamplerConfig(BaseSettings):
         json_schema_extra=_PER_REQUEST,
     )
     population_mean: float = Field(
-        default=127.5,
+        default=UNIFORM_BYTE_MEAN,
         description="Null-hypothesis mean of byte values {0..255}",
         json_schema_extra=_PER_REQUEST,
     )
     population_std: float = Field(
-        default=73.61215932167728,
-        description="Population std for continuous uniform [0, 255]",
+        # The standard deviation of one uniform byte, sqrt((256**2 - 1) / 12).
+        # Until 2026-12 this was 255 / sqrt(12) = 73.612, the value of a
+        # continuous uniform on [0, 255]: 0.39% too small, so every z was
+        # 0.39% too large and u was not quite uniform under uniform bytes.
+        default=UNIFORM_BYTE_STD,
+        description="Null-hypothesis standard deviation of byte values {0..255}",
         json_schema_extra=_PER_REQUEST,
     )
     uniform_clamp_epsilon: float = Field(

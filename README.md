@@ -647,8 +647,20 @@ sending both keys in `vllm_xargs`:
 ```
 
 The file is `<QR_TOKEN_LOG_DIR>/<request id>.jsonl`, with `/` in the id written
-as `__`. The id may use letters, digits and `._:/@=+-`. One JSON object per
-line, one line per token:
+as `__`. The id may use letters, digits and `._:/@=+-`. Every line is one JSON
+object. The first line is the header:
+
+```json
+{"event": "header", "log_version": 2, "sampler_version": "0.1.0", "entropy_source": "quantum_grpc"}
+```
+
+| Field | Meaning |
+|---|---|
+| `log_version` | The layout of the file. It is raised when a field of a token line is removed or changes meaning, so a reader can refuse a file it would misread. This document describes version 2 |
+| `sampler_version` | The installed qr-sampler |
+| `entropy_source` | The source the request was routed to (its `qr_entropy_source_type` after presets and defaults). It says what was asked for; `entropy_is_fallback` on a token line says whether that token got it |
+
+Then one line per token:
 
 | Field | Meaning |
 |---|---|
@@ -666,30 +678,44 @@ line, one line per token:
 | `ref_mean`, `ref_se` | The mean and standard error `u` was computed with: `u = Phi((sample_mean - ref_mean) / ref_se)`, clamped |
 | `z_frozen`, `z_sliding` | The server's `z` of this draw against the card's frozen baseline and against its sliding window, whichever drove the sampling (`null` where the server sent none) |
 | `ref_fingerprint`, `ref_window`, `ref_fill` | The hash of the fingerprint, the server's window length W, and the draws in the window for this draw |
-| `timestamp_ns` | When sampling of the token began |
+| `timestamp_ns` | When sampling of the token began: wall-clock time in nanoseconds since the epoch |
 
-The first line also has `entropy_source_used` and `top_entries`: the candidates
-after temperature and truncation as `[token_id, probability]` pairs, most
-probable first, cut at the smallest set holding 0.9995 of the probability. Later
-lines leave the candidate list out, which keeps a line under about 650 bytes.
+The first token's line also has `top_entries`: the candidates after temperature
+and truncation as `[token_id, probability]` pairs, most probable first, cut at
+the smallest set holding 0.9995 of the probability. Later lines leave the
+candidate list out, which keeps a line under about 650 bytes.
 
-One line is not a token: a reply frozen between two tokens by the engine's
-YieldingScheduler gets, when it comes back, the line
-`{"event": "freeze", "token_index": k, "frozen_ms": n}` (frozen before token
-`k`, for `n` milliseconds). It has `event` and no `token_id`; a reader of token
-lines skips it. With pipeline parallelism this line is not yet written safely,
-as
-[deployments/qr-server/README.md](deployments/qr-server/README.md#interactive-first-the-freeze-of-research-replies)
-explains.
+A line with an `event` field is not a token and has no `token_id`; a reader of
+token lines skips every such line. Besides the header there is one more: a
+reply frozen between two tokens by the engine's YieldingScheduler gets, when it
+comes back, the line `{"event": "freeze", "token_index": k, "frozen_ms": n}`
+(frozen before token `k`, for `n` milliseconds), written just before the line of
+token `k`.
+
+What a reader can rely on:
+
+- Lines are numbered by the token's position in the reply. The engine samples
+  a step or two past the token that ends a reply and discards them, so a file
+  can hold more token lines than the reply has tokens. The first lines, up to
+  the reply's length, are the reply's.
+- A request that the engine preempts and adds again continues its file: the
+  lines already written stay.
+- A file is rewritten from the start when its request id is used again.
+- Only the worker that samples writes. With pipeline parallelism every worker
+  of the engine is told of every request, and the file is opened by the first
+  token line, so a worker that never samples never touches it.
+
+Version 1 of the layout (qr-sampler before December 2026) had no header, put
+`entropy_source_used` on the first token's line, and its `timestamp_ns` was a
+monotonic counter of the machine, not wall-clock time.
 
 The reference fields are on every row of a byte-path token. A fallback token's
 row, and a row on the server-draw path, has none of them.
 
 The log never changes sampling. The two keys are not part of the configuration,
 so a logged request has the same config hash and draws the same tokens as the
-same request without them. A file is rewritten from the start when its request
-id is used again. Probabilities are 32-bit floats inside the engine, so a
-bracket's width equals `token_prob` to about 1e-7, not exactly.
+same request without them. Probabilities are 32-bit floats inside the engine,
+so a bracket's width equals `token_prob` to about 1e-7, not exactly.
 
 Environment-only settings (read outside the config model):
 
@@ -710,7 +736,7 @@ Environment-only settings (read outside the config model):
 | `QR_DRAW_BLOCK_BYTES` | `qr_draw_block_bytes` | `0` | Raw block size for server-integrated draws (`0` = server default) |
 | `QR_SAMPLE_COUNT` | `qr_sample_count` | `4800` | Entropy bytes fetched per token (800 AES blocks at the default discard) |
 | `QR_POPULATION_MEAN` | `qr_population_mean` | `127.5` | Null-hypothesis mean for byte values |
-| `QR_POPULATION_STD` | `qr_population_std` | `73.612...` | Population std for uniform [0, 255] |
+| `QR_POPULATION_STD` | `qr_population_std` | `73.90027063549903` | Null-hypothesis standard deviation of one uniform byte, `sqrt((256^2 - 1) / 12)`. Until December 2026 the default was `255 / sqrt(12)` = 73.612, which made every `z` 0.39% too large |
 | `QR_CONDITIONING_MODE` | `qr_conditioning_mode` | `raw` | `raw` serves the device's measured bytes; `aes128` has the entropy server encrypt its raw read with AES-128 block by block and serve only the head of each output block (uniform bytes). gRPC sources and byte-path amplifiers only |
 | `QR_CONDITIONING_KEY` | `qr_conditioning_key` | `00000000000000000000000000000000` | `aes128`: the public 128-bit key, 32 hexadecimal characters |
 | `QR_CONDITIONING_DISCARD_BITS` | `qr_conditioning_discard_bits` | `80` | `aes128`: bits discarded from each 128-bit output block, one of 64, 72, ..., 120 (at least half) |

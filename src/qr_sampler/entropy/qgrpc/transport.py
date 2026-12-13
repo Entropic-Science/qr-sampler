@@ -98,6 +98,7 @@ def byte_meta_of(msg: EntropyResponse) -> ByteMeta:
         ref_window_draws=msg.ref_window_draws,
         ref_window_fill=msg.ref_window_fill,
         ref_window_bytes=msg.ref_window_bytes,
+        server_version=msg.server_version,
     )
 
 
@@ -397,14 +398,22 @@ class GrpcTransport:
         #: The ``api_level`` of the server's latest answer (0 until one
         #: arrives, and from a server older than the draw context).
         self.api_level = 0
+        #: The package version the server named in its latest answer (``""``
+        #: until one arrives, and from a server older than the field).
+        self.server_version = ""
 
     def _metadata_for(self, conditioning: Conditioning) -> tuple[tuple[str, str], ...] | None:
         """Call metadata: API key plus the conditioning selection."""
         return (self._metadata + conditioning.metadata()) or None
 
-    def _checked(self, msg: EntropyResponse) -> EntropyResponse:
-        """Note the server's ``api_level``; fail a byte answer without payload."""
+    def _note_server(self, msg: EntropyResponse) -> None:
+        """Remember what the server said of itself in this answer."""
         self.api_level = msg.api_level
+        self.server_version = msg.server_version
+
+    def _checked(self, msg: EntropyResponse) -> EntropyResponse:
+        """Note the server's level and version; fail a byte answer without payload."""
+        self._note_server(msg)
         if not msg.data:
             raise EntropyUnavailableError(
                 "Failed to decode gRPC response: field 1 (bytes) not found"
@@ -554,7 +563,7 @@ class GrpcTransport:
                 request_bytes, timeout=timeout_s, metadata=self._metadata or None
             )
             msg = EntropyResponse.FromString(raw_response)
-        self.api_level = msg.api_level
+        self._note_server(msg)
 
     # --- Server-integrated draws (PurityService) ---
 
