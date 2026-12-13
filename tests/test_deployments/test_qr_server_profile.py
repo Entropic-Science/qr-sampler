@@ -4,9 +4,10 @@
 per-app ``*-vllm`` + ``*-qbert0g`` units into ONE shared vLLM engine and ONE
 shared Qbert0G daemon (spec §4.1, AC-1). These are deployment artifacts, not
 importable code, so nothing else in the suite touches them — this test asserts
-the profile exists, the systemd units are structurally sane, the load-bearing
-serialization flag is present (``--max-num-seqs 1``, spec §3.2 / AC-7), and the
-shared entropy config pins the two-card pool (one card per reply, no
+the profile exists, the systemd units are structurally sane, the engine's
+running batch comes from the profile ``.env`` (``--max-num-seqs
+${SHARED_MAX_NUM_SEQS}``, no longer the hard-pinned ``1`` of spec §3.2 / AC-7),
+and the shared entropy config pins the two-card pool (one card per reply, no
 failover).
 
 ``systemd-analyze verify`` is not available on the dev box (Windows), so the
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import yaml
 
 _PROFILE = Path(__file__).resolve().parents[2] / "deployments" / "qr-server"
@@ -64,8 +66,10 @@ class TestSystemdUnitsParse:
         Was a hard-pinned ``--max-num-seqs 1`` for the fairness/serialization
         guarantee (AC-7); relaxed once daemon-side draw failover was disabled
         so a busy draw card waits instead of mis-routing. The value comes
-        from the profile ``.env`` (default 4 for quantum serving; 16 is the
-        PRNG-research bypass setting) so it must NOT be a hard-coded literal.
+        from the profile ``.env``: while a study runs it is the harness's
+        ``QR_EVALS_MAX_INFLIGHT`` plus four spare slots for people
+        (``SHARED_MAX_NUM_SEQS = QR_EVALS_MAX_INFLIGHT + 4``, README
+        "Interactive first"), so it must NOT be a hard-coded literal.
         """
         text = (_PROFILE / "qr-sampler-vllm.service").read_text(encoding="utf-8")
         assert "--max-num-seqs ${SHARED_MAX_NUM_SEQS}" in text
@@ -166,7 +170,7 @@ class TestSharedConfigMirrorsQbert0G:
             / "qbert0g.config.yaml.example"
         )
         if not sibling.is_file():
-            return
+            pytest.skip("Qbert0G sibling checkout absent")
         # Compared with LF line ends: a Windows checkout with core.autocrlf
         # gives either copy CRLF while the committed blobs are both LF.
         here = (_PROFILE / "qbert0g.config.yaml.example").read_bytes()

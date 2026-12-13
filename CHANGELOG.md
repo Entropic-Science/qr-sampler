@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Tests — copies removed, four weak tests now assert
+
+#### 2026-12-13
+
+- `test_zscore_thought.py` drops eleven tests copied from `test_zscore.py`;
+  their inputs join the test that holds the thought amplifier byte-identical
+  to `zscore_mean`. The two groups of "does not raise" validation tests
+  (`TestValidateExtraArgs`, `TestValidateParams`) are one parametrized test
+  each.
+- The two `close()` tests spy on what they claim to delegate to, the small
+  vocabulary test proves the CDF fast path is skipped, and the Qbert0G mirror
+  check reports a skip when the sibling checkout is absent. No source changed.
+
 ### Changed — the qr-server profile keeps four spare slots for people
 
 #### 2026-12-13

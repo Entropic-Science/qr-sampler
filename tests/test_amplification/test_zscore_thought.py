@@ -1,8 +1,8 @@
 """Tests for the ZScoreThoughtAmplifier.
 
-Mirrors ``test_zscore.py`` to prove the per-token path is byte-identical to
-``ZScoreMeanAmplifier``, and adds coverage for the optional, duck-typed
-thought-level protocol (``begin_thought`` / ``thought_aggregate``).
+Proves the per-token path is byte-identical to ``ZScoreMeanAmplifier`` (whose
+own tests are in ``test_zscore.py``), and adds coverage for the optional,
+duck-typed thought-level protocol (``begin_thought`` / ``thought_aggregate``).
 """
 
 from __future__ import annotations
@@ -39,83 +39,16 @@ def amplifier(config: QRSamplerConfig) -> ZScoreThoughtAmplifier:
 class TestZScoreThoughtPerTokenBehavior:
     """The per-token path must behave exactly like ZScoreMeanAmplifier."""
 
-    def test_known_value_unbiased(self, amplifier: ZScoreThoughtAmplifier) -> None:
-        """Bytes with mean exactly 127.5 should produce u ≈ 0.5."""
-        raw = bytes([0, 255] * 1000)
-        result = amplifier.amplify(raw)
-        assert abs(result.u - 0.5) < 0.01
-
-    def test_known_value_high_bias(self, amplifier: ZScoreThoughtAmplifier) -> None:
-        """All-255 bytes should produce u close to 1.0."""
-        raw = bytes([255] * 1000)
-        result = amplifier.amplify(raw)
-        assert result.u > 0.99
-
-    def test_known_value_low_bias(self, amplifier: ZScoreThoughtAmplifier) -> None:
-        """All-0 bytes should produce u close to 0.0."""
-        raw = bytes([0] * 1000)
-        result = amplifier.amplify(raw)
-        assert result.u < 0.01
-
-    def test_u_is_clamped(self, amplifier: ZScoreThoughtAmplifier) -> None:
-        """u should never be exactly 0.0 or 1.0 due to epsilon clamping."""
-        raw = bytes([255] * 100000)
-        result = amplifier.amplify(raw)
-        assert result.u < 1.0
-        assert result.u > 0.0
-
-    def test_clamping_lower_bound(self, amplifier: ZScoreThoughtAmplifier) -> None:
-        """u should never go below epsilon."""
-        raw = bytes([0] * 100000)
-        result = amplifier.amplify(raw)
-        assert result.u >= 1e-10
-
-    def test_sem_is_derived(self, amplifier: ZScoreThoughtAmplifier) -> None:
-        """SEM should equal population_std / sqrt(N)."""
-        raw = bytes([100] * 256)
-        result = amplifier.amplify(raw)
-        expected_sem = UNIFORM_BYTE_STD / math.sqrt(256)
-        assert abs(result.diagnostics["sem"] - expected_sem) < 1e-10
-
     def test_diagnostics_key_set_is_exact(self, amplifier: ZScoreThoughtAmplifier) -> None:
         """Diagnostics should contain exactly the zscore_mean key set."""
         raw = bytes([128] * 100)
         result = amplifier.amplify(raw)
         assert set(result.diagnostics) == _DIAGNOSTIC_KEYS
 
-    def test_diagnostics_sample_count(self, amplifier: ZScoreThoughtAmplifier) -> None:
-        """sample_count should match the byte count."""
-        raw = bytes([42] * 500)
-        result = amplifier.amplify(raw)
-        assert result.diagnostics["sample_count"] == 500
-
-    def test_diagnostics_sample_mean(self, amplifier: ZScoreThoughtAmplifier) -> None:
-        """sample_mean should match numpy mean of bytes."""
-        raw = bytes([10, 20, 30])
-        result = amplifier.amplify(raw)
-        assert abs(result.diagnostics["sample_mean"] - 20.0) < 1e-10
-
     def test_empty_bytes_raises(self, amplifier: ZScoreThoughtAmplifier) -> None:
         """Empty input should raise SignalAmplificationError."""
         with pytest.raises(SignalAmplificationError, match="empty"):
             amplifier.amplify(b"")
-
-    def test_single_byte(self, amplifier: ZScoreThoughtAmplifier) -> None:
-        """Single byte should work (extreme z-score, clamped u)."""
-        raw = bytes([200])
-        result = amplifier.amplify(raw)
-        assert 0.0 < result.u < 1.0
-        assert result.diagnostics["sample_count"] == 1
-
-    def test_result_is_frozen(self, amplifier: ZScoreThoughtAmplifier) -> None:
-        """AmplificationResult should be immutable."""
-        result = amplifier.amplify(bytes([128] * 100))
-        with pytest.raises(AttributeError):
-            result.u = 0.42  # type: ignore[misc]
-
-    def test_is_subclass_of_abc(self) -> None:
-        """ZScoreThoughtAmplifier should be a SignalAmplifier subclass."""
-        assert issubclass(ZScoreThoughtAmplifier, SignalAmplifier)
 
     def test_is_subclass_of_zscore_mean(self) -> None:
         """It should subclass ZScoreMeanAmplifier to inherit the exact math."""
@@ -135,6 +68,12 @@ class TestByteIdenticalToZScoreMean:
             bytes([200]),
             bytes(range(256)) * 4,
             bytes([7, 11, 13, 250, 3, 99]),
+            bytes([255] * 100000),
+            bytes([0] * 100000),
+            bytes([100] * 256),
+            bytes([128] * 100),
+            bytes([42] * 500),
+            bytes([10, 20, 30]),
         ],
     )
     def test_u_and_diagnostics_match(self, config: QRSamplerConfig, raw: bytes) -> None:

@@ -402,21 +402,21 @@ class TestNonOverridableFields:
 class TestValidateExtraArgs:
     """Test the standalone validation function."""
 
-    def test_valid_keys_pass(self) -> None:
-        validate_extra_args({"qr_top_k": 100, "qr_top_p": 0.95})
-
-    def test_non_qr_keys_ignored(self) -> None:
-        validate_extra_args({"other_key": 42, "another": "value"})
+    @pytest.mark.parametrize(
+        "extra_args",
+        [
+            pytest.param({"qr_top_k": 100, "qr_top_p": 0.95}, id="valid_keys"),
+            pytest.param({"other_key": 42, "another": "value"}, id="non_qr_keys_ignored"),
+            pytest.param({}, id="empty"),
+            pytest.param({"qr_top_k": 100, "other": 42}, id="mixed_valid_and_non_qr_keys"),
+        ],
+    )
+    def test_accepted_args_pass(self, extra_args: dict[str, object]) -> None:
+        validate_extra_args(extra_args)
 
     def test_unknown_field_raises(self) -> None:
         with pytest.raises(ConfigValidationError, match="Unknown config field"):
             validate_extra_args({"qr_nonexistent_field": 42})
-
-    def test_empty_args_pass(self) -> None:
-        validate_extra_args({})
-
-    def test_mixed_valid_and_non_qr_keys(self) -> None:
-        validate_extra_args({"qr_top_k": 100, "other": 42})
 
 
 # ---------------------------------------------------------------------------
