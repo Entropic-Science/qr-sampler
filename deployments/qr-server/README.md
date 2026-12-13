@@ -471,15 +471,53 @@ same step whatever its arm, source or card, and with no interactive traffic (or
 no research) the engine schedules exactly as without the flag.
 
 **The flag is the switch.** `QR_SCHEDULER_ARGS` empty (the default) means no
-freeze and no other change. The scheduler subclasses vLLM internals that are not
-a public API (`running`, `waiting`, `_preempt_request`, `_free_request`,
-`SchedulerOutput.preempted_req_ids`), read from **vLLM 0.17.0**. Before turning
-it on, confirm the box's vLLM version (`vllm --version`) and run
-`pytest tests/test_engines/test_vllm_scheduler.py` in the engine's environment:
-its contract tests run against the installed vLLM there (they skip elsewhere).
-With `--async-scheduling` in effect a preempted reply may have a token in
-flight; vLLM's own preemption has the same case, but check a frozen reply's
-token log on the box before relying on it.
+freeze and no other change. The flag always names `YieldingScheduler`. On an
+engine that schedules asynchronously (vLLM's default, and this box's) it builds
+on vLLM's `AsyncScheduler`, otherwise on `Scheduler`: the choice vLLM makes
+itself when no class is named.
+
+**vLLM 0.24.x is the supported line.** The scheduler extends vLLM internals that
+are not a public API: `schedule`, `update_from_output`, `_preempt_request`,
+`_free_request`, the queues `running`, `waiting` and `skipped_waiting`, and
+`preempted_req_ids` and `total_num_scheduled_tokens` of `SchedulerOutput`. They
+were read from vLLM 0.24.0. The scheduler refuses to start on a vLLM that lacks
+one of them, and logs a warning on any other release line. Before turning the
+flag on, and after every vLLM upgrade, run its tests in the engine's
+environment from a scratch copy of the repository (never from the installed
+checkout):
+
+```
+QR_ENTROPY_STATUS_FILE= QR_SAMPLER_PERF_FILE= CUDA_VISIBLE_DEVICES= \
+  python -m pytest tests/test_engines/test_vllm_scheduler.py \
+                   tests/test_engines/test_vllm_scheduler_real.py
+```
+
+The first file holds the contract with the installed vLLM, the second builds
+vLLM's real scheduler from a config and steps it (no model, no GPU, a few
+seconds). Both skip where vLLM is not installed, so a run that reports them
+skipped has checked nothing. The suite keeps the engine's status, performance
+and freeze files in its own temp folder; the two empty variables are a second
+guard on a machine that serves.
+
+**Steps in flight.** With pipeline parallelism the engine has up to four steps
+out at once, so a reply frozen in one step can still have tokens on their way
+from the three before it. vLLM accepts them when they return, as after a
+preemption of its own, so no sampled token is dropped. The scheduler lets a
+frozen reply back in only once those steps have returned, because vLLM would
+otherwise rebuild the reply from a token list that lacks them. With a real
+interactive request that moment is long past. After one that is aborted at
+once, `research_frozen` stays above zero for a few steps while
+`interactive_active` is already `false`.
+
+**The token log of a frozen reply is not yet safe under pipeline parallelism.**
+Each of the four workers runs its own logits processor, and each opens the
+reply's token log when the request is added. On the return from a freeze every one of
+them writes the freeze row, and the three that never sample write it at the
+start of the file, over the first token's row. This was read from vLLM 0.24.0
+(`update_state` runs on every rank) and reproduced with two logits processors
+on one file; it has not been observed on the box. Until the log is written by
+the sampling rank alone, leave the flag off for any run whose token logs are
+analysed.
 
 What a freeze keeps:
 
@@ -504,7 +542,10 @@ How a freeze is recorded: on its return the reply's token log gets one row
 `interactive_active` (`null` without the scheduler) and `research_frozen` (how
 many research requests are held back). A client whose research stream has gone
 quiet keeps waiting while `research_frozen` is above zero; a frozen reply is not
-a failed one.
+a failed one. If research stays held for more than 30 seconds with no
+interactive request, the engine logs `scheduler.return_late`: steps issued
+before the freeze have not come back, which points at the engine, not at the
+client.
 
 ## `GET /health/entropy` — the passive health route
 

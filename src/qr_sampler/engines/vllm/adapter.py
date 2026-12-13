@@ -50,7 +50,7 @@ from qr_sampler.core.pipeline import (
 )
 from qr_sampler.core.types import PrefetchContext
 from qr_sampler.engines.base import EngineAdapter
-from qr_sampler.engines.vllm.freeze import ParkedReplies
+from qr_sampler.engines.vllm.freeze import SCHEDULER_CLASS_NAMES, ParkedReplies
 from qr_sampler.engines.vllm.telemetry import _PerfAggregator
 from qr_sampler.entropy.base import DrawContext
 from qr_sampler.entropy.seeded import SeededPrngSource
@@ -125,10 +125,6 @@ def _process_default_config() -> QRSamplerConfig:
     return defaults
 
 
-#: The scheduler class whose freezes the adapter honours (``--scheduler-cls``).
-_YIELDING_SCHEDULER = "YieldingScheduler"
-
-
 def _freeze_enabled(vllm_config: Any) -> bool:
     """Whether the engine runs the YieldingScheduler (``--scheduler-cls``).
 
@@ -138,9 +134,9 @@ def _freeze_enabled(vllm_config: Any) -> bool:
     scheduler_config = getattr(vllm_config, "scheduler_config", None)
     scheduler_cls = getattr(scheduler_config, "scheduler_cls", None)
     if isinstance(scheduler_cls, str):
-        return scheduler_cls.rsplit(".", 1)[-1] == _YIELDING_SCHEDULER
+        return scheduler_cls.rsplit(".", 1)[-1] in SCHEDULER_CLASS_NAMES
     if isinstance(scheduler_cls, type):
-        return any(klass.__name__ == _YIELDING_SCHEDULER for klass in scheduler_cls.__mro__)
+        return any(klass.__name__ in SCHEDULER_CLASS_NAMES for klass in scheduler_cls.__mro__)
     return False
 
 

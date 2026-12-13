@@ -117,6 +117,36 @@ argv anywhere, validate flags against
 `vllm.entrypoints.openai.cli_args:make_arg_parser` at startup rather
 than discovering renames in production tracebacks.
 
+### The freeze scheduler extends vLLM internals (2026-12)
+
+- vLLM chooses `AsyncScheduler` or `Scheduler` from `async_scheduling` only
+  when no `--scheduler-cls` is given. A custom class must make that choice
+  itself (`YieldingScheduler.__new__`), or an asynchronous engine runs the
+  synchronous scheduler.
+- The engine calls `schedule(throttle_prefills)` by position (0.24). An
+  override passes `*args, **kwargs` through.
+- There are two waiting queues, `waiting` and `skipped_waiting`. With the
+  first-come policy vLLM admits from the second before the first.
+- Asynchronous scheduling and pipeline parallelism put several steps out at
+  once (four on the box). `_preempt_request` leaves their tokens alone and
+  `update_from_output` accepts them for a preempted request. vLLM then tells
+  the worker that a resumed reply has `num_output_tokens +
+  num_output_placeholders` output tokens, so a reply resumed before those
+  steps return is rebuilt wrongly. `reset_prefix_cache` avoids this by
+  discarding them; the freeze waits for them instead, so the token log keeps
+  one row per token.
+- With several steps out, vLLM issues a step or two past a reply's last token
+  and ignores what comes back for them (seen on the real scheduler, stepped
+  without a model). On an engine the worker would run those steps, logits
+  processor included; that was not observed.
+- A contract test that reads source strings is cheap and catches a renamed
+  call. It does not catch a changed call signature or a changed base class:
+  the old tests passed 25 of 26 on 0.24.0 while the scheduler could not take
+  one step. `test_vllm_scheduler_real.py` builds the real scheduler for that.
+- `update_state` of a logits processor runs on every pipeline rank; only the
+  last rank samples. Anything a logits processor writes to a shared file is
+  written once per rank.
+
 ### Sampling hot-path perf tranche (2026-07)
 
 The per-token sampler cost — not the QRNG round trip — was the concurrent

@@ -115,9 +115,11 @@ StateDirectory=qr-sampler
 # a supervised study session) is generating, every research reply
 # (qr_request_class=research) is frozen between two tokens and no research
 # sample starts; they continue when it has finished. Empty, nothing changes.
-# The scheduler subclasses vLLM internals read from vLLM 0.17.0: CONFIRM THE
-# BOX'S vLLM VERSION (`vllm --version`) and run
-# tests/test_engines/test_vllm_scheduler.py against it before turning it on.
+# The scheduler extends vLLM internals read from vLLM 0.24.0 and supports
+# 0.24.x only: it refuses to start on a vLLM that lacks one of them. Before
+# turning it on, and after every vLLM upgrade, run
+# tests/test_engines/test_vllm_scheduler.py and test_vllm_scheduler_real.py in
+# the engine's environment (README "Interactive first" has the command).
 # Unbraced on purpose: systemd drops an empty $VAR and splits a set one into
 # words. See README "Interactive first: the freeze of research replies".
 ExecStart=/usr/bin/env vllm serve ${SHARED_MODEL_PATH} \
