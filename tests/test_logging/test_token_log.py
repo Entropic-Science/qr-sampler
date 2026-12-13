@@ -25,6 +25,7 @@ from qr_sampler.logging.token_log import (
     CANDIDATE_MASS,
     HEADER_EVENT,
     LOG_DIR_ENV,
+    RESUME_EVENT,
     TOKEN_LOG_VERSION,
     TokenLogWriter,
     header_row,
@@ -743,6 +744,53 @@ class TestAdapter:
         assert [r["token_index"] for r in rows] == list(range(10))
         assert [r["token_id"] for r in rows] == output
         assert path.read_bytes().startswith(before)
+        # The log says where the reply came back with a new sampler state:
+        # one row, before the first token sampled after it.
+        lines = _lines(path)
+        assert [line.get("event") for line in lines] == [
+            "header",
+            *[None] * 6,
+            RESUME_EVENT,
+            *[None] * 4,
+        ]
+        assert lines[7] == {"event": "resume", "token_index": 6}
+
+    def test_a_request_added_once_has_no_resume_row(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(LOG_DIR_ENV, str(tmp_path))
+        adapter = _make_adapter()
+        try:
+            _generate(adapter, {"qr_token_log": True, "qr_request_id": REQUEST_ID}, steps=5)
+        finally:
+            adapter.close()
+        events = [line.get("event") for line in _lines(log_path(tmp_path, REQUEST_ID))]
+        assert events == ["header", *[None] * 5]
+
+    def test_a_reply_added_again_without_a_log_is_only_logged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        adapter = _make_adapter()
+        params = MockSamplingParams(extra_args={"qr_preset": "deterministic_prng", "qr_seed": SEED})
+        try:
+            with caplog.at_level("INFO", logger="qr_sampler"):
+                for output in ([], [5, 6, 7]):
+                    adapter.update_state(
+                        MockBatchUpdate(
+                            added=[
+                                MockAddedRequest(
+                                    req_index=0, sampling_params=params, output_tok_ids=output
+                                )
+                            ]
+                        )
+                    )
+                    adapter.update_state(MockBatchUpdate(removed=[0]))
+        finally:
+            adapter.close()
+        resumed = [
+            r for r in caplog.records if getattr(r, "event", "") == "entropy.request.resumed"
+        ]
+        assert [r.token_index for r in resumed] == [3]
 
     def test_no_directory_means_no_file_and_no_failure(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

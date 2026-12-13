@@ -59,7 +59,12 @@ from qr_sampler.exceptions import (
     EntropyUnavailableError,
     RequestRejectedError,
 )
-from qr_sampler.logging.token_log import TokenLogWriter, log_path, token_log_dir
+from qr_sampler.logging.token_log import (
+    RESUME_EVENT,
+    TokenLogWriter,
+    log_path,
+    token_log_dir,
+)
 from qr_sampler.temperature.registry import TemperatureStrategyRegistry
 
 # Formal V1 LogitsProcessor base.
@@ -873,6 +878,32 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
         )
         return True
 
+    def _record_resume(self, req_idx: int, state: _RequestState, output_tok_ids: Any) -> None:
+        """At an add, note that the request comes back with tokens and a new state.
+
+        vLLM takes a running request out of its batch when it preempts it (it
+        does so when the KV cache runs out, the lowest priority first) and
+        adds it again later with the tokens it has. Nothing tells the logits
+        processor why a row was removed, so the state the reply had is gone
+        by then: a stateful temperature strategy starts again in the middle
+        of the reply. The reply's tokens and its token log are kept. The row
+        lets a reader of the log know which replies this happened to, and
+        where; like a freeze row it is written just before the next token
+        row, and only by the rank that samples.
+        """
+        tokens = len(output_tok_ids or [])
+        if tokens == 0:
+            return
+        row = {"event": RESUME_EVENT, "token_index": tokens}
+        if state.token_log is not None:
+            state.token_log.write_event(row)
+        logger.info(
+            "request %d added again at token %d: its sampler state was rebuilt",
+            req_idx,
+            tokens,
+            extra={"event": "entropy.request.resumed", "req_idx": req_idx, "token_index": tokens},
+        )
+
     def _record_freeze(self, req_idx: int, state: _RequestState, output_tok_ids: Any) -> None:
         """At a re-add, note the freeze the request has come back from, if any.
 
@@ -897,7 +928,8 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
             "request %d continues after a freeze of %d ms",
             req_idx,
             row["frozen_ms"],
-            extra={"event": "entropy.request.thawed", "req_idx": req_idx, **row},
+            # The row's own "event" must not replace the name of this log line.
+            extra={**row, "event": "entropy.request.thawed", "req_idx": req_idx},
         )
 
     def _restore_parked(
@@ -1157,6 +1189,9 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
                 req_idx, extra_args, req_config.entropy_source_type
             )
             self._request_states[req_idx] = state
+            # A request added with tokens and no parked state was taken out
+            # of the batch and has come back: its state was just rebuilt.
+            self._record_resume(req_idx, state, output_tok_ids)
             # A frozen request whose state could not be parked (it left the
             # batch before the freeze) is rebuilt, but its freeze is written.
             self._record_freeze(req_idx, state, output_tok_ids)

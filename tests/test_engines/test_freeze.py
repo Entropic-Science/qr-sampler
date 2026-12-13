@@ -184,6 +184,29 @@ class TestParkAndRestore:
             adapter.close()
         assert [c.reply_id for c in fake.released] == ["arm/q/7"]
 
+    def test_a_reply_that_keeps_its_state_gets_no_resume_row(
+        self, registry: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A freeze parks the state: the reply comes back with the one it had."""
+        monkeypatch.setenv("QR_TOKEN_LOG_DIR", str(tmp_path / "logs"))
+        adapter, _ = _freezing_adapter(registry)
+        writer = FreezeWriter(registry)
+        try:
+            output: list[int] = []
+            _add(adapter, output, **_RESEARCH)
+            _step(adapter)
+            output.append(1)
+            writer.frozen("arm/q/7", 1)
+            _remove(adapter)
+            writer.thawed("arm/q/7")
+            _add(adapter, output, **_RESEARCH)
+            _step(adapter)
+            output.append(1)
+        finally:
+            adapter.close()
+        rows = _rows(tmp_path / "logs" / "arm__q__7.jsonl")
+        assert [r.get("event") for r in rows] == ["header", None, "freeze", None]
+
     def test_a_second_freeze_is_parked_again(
         self, registry: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -288,11 +311,13 @@ class TestParkAndRestore:
         finally:
             adapter.close()
         rows = _rows(tmp_path / "logs" / "arm__q__7.jsonl")
-        # The rebuilt state continues the file: the two rows stay, the freeze
-        # is written once, before the token that follows it.
-        assert [r.get("event") for r in rows] == ["header", None, None, "freeze", None]
-        assert [r.get("token_index") for r in rows[1:]] == [0, 1, 2, 2]
-        assert rows[3] == {"event": "freeze", "token_index": 2, "frozen_ms": rows[3]["frozen_ms"]}
+        # The rebuilt state continues the file: the two rows stay, and before
+        # the token that follows come the note that the state is a new one and
+        # the freeze, each written once.
+        assert [r.get("event") for r in rows] == ["header", None, None, "resume", "freeze", None]
+        assert [r.get("token_index") for r in rows[1:]] == [0, 1, 2, 2, 2]
+        assert rows[3] == {"event": "resume", "token_index": 2}
+        assert rows[4] == {"event": "freeze", "token_index": 2, "frozen_ms": rows[4]["frozen_ms"]}
 
     def test_a_rank_that_never_samples_leaves_the_log_alone(
         self, registry: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -365,8 +390,9 @@ class TestParkAndRestore:
             sampling.close()
             idle.close()
         rows = _rows(path)
-        assert [r.get("token_index") for r in rows[1:]] == [0, 1, 2, 3, 4, 5]
-        assert [r.get("event") for r in rows] == ["header", *[None] * 6]
+        # One resume row, from the rank that samples, before the token after it.
+        assert [r.get("token_index") for r in rows[1:]] == [0, 1, 2, 3, 4, 4, 5]
+        assert [r.get("event") for r in rows] == ["header", *[None] * 4, "resume", None, None]
 
     def test_records_older_than_the_adapter_are_ignored(self, registry: Path) -> None:
         writer = FreezeWriter(registry)

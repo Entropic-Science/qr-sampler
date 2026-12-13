@@ -74,10 +74,17 @@ Properties the readers rely on:
 
 A row with an ``event`` key is not a token and holds no position; a reader
 that indexes token rows skips every such row, whatever the event. Besides the
-header there is ``{"event": "freeze", "token_index": k, "frozen_ms": n}``: the
-reply was frozen between tokens ``k - 1`` and ``k`` while interactive traffic
-had the engine, for ``n`` milliseconds (see
-:mod:`qr_sampler.engines.vllm.freeze`).
+header there are two:
+
+* ``{"event": "freeze", "token_index": k, "frozen_ms": n}``: the reply was
+  frozen between tokens ``k - 1`` and ``k`` while interactive traffic had the
+  engine, for ``n`` milliseconds (see :mod:`qr_sampler.engines.vllm.freeze`).
+  Its sampler state was kept.
+* ``{"event": "resume", "token_index": k}``: the engine took the reply out of
+  its batch after token ``k - 1`` and added it again (vLLM preempts a reply
+  when its KV cache runs out). The tokens and the rows are kept; the reply's
+  sampler state was rebuilt, so a stateful temperature strategy starts again
+  at token ``k``.
 
 **Only what samples writes.** A writer opens its file when it is given the
 first token row, not when it is made. With pipeline parallelism every worker
@@ -120,6 +127,9 @@ LOG_DIR_ENV = "QR_TOKEN_LOG_DIR"
 TOKEN_LOG_VERSION = 2
 #: The ``event`` of the header row.
 HEADER_EVENT = "header"
+#: The ``event`` of the row a reply gets when the engine took it out of its
+#: batch and added it again (a preemption), so its sampler state was rebuilt.
+RESUME_EVENT = "resume"
 
 #: Share of the probability mass the first token's candidate list must hold.
 CANDIDATE_MASS = 0.9995
@@ -395,6 +405,7 @@ __all__ = [
     "HEADER_EVENT",
     "LOG_DIR_ENV",
     "MAX_CANDIDATES",
+    "RESUME_EVENT",
     "TOKEN_LOG_VERSION",
     "TokenLogWriter",
     "header_row",
