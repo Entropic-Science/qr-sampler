@@ -686,11 +686,17 @@ the smallest set holding 0.9995 of the probability. Later lines leave the
 candidate list out, which keeps a line under about 650 bytes.
 
 A line with an `event` field is not a token and has no `token_id`; a reader of
-token lines skips every such line. Besides the header there is one more: a
-reply frozen between two tokens by the engine's YieldingScheduler gets, when it
-comes back, the line `{"event": "freeze", "token_index": k, "frozen_ms": n}`
-(frozen before token `k`, for `n` milliseconds), written just before the line of
-token `k`.
+token lines skips every such line. Besides the header there are two, each
+written just before the line of token `k`:
+
+- `{"event": "freeze", "token_index": k, "frozen_ms": n}`: the engine's
+  YieldingScheduler froze the reply before token `k`, for `n` milliseconds. The
+  reply kept its sampler state.
+- `{"event": "resume", "token_index": k}`: the engine took the reply out of its
+  running batch after token `k - 1` and added it again. vLLM does this when it
+  preempts a reply because the KV cache is full. The tokens and the lines are
+  kept; the sampler state of the reply was rebuilt, so a stateful temperature
+  strategy starts again at token `k`.
 
 What a reader can rely on:
 
@@ -699,7 +705,7 @@ What a reader can rely on:
   can hold more token lines than the reply has tokens. The first lines, up to
   the reply's length, are the reply's.
 - A request that the engine preempts and adds again continues its file: the
-  lines already written stay.
+  lines already written stay, and a `resume` line marks the place.
 - A file is rewritten from the start when its request id is used again.
 - Only the worker that samples writes. With pipeline parallelism every worker
   of the engine is told of every request, and the file is opened by the first

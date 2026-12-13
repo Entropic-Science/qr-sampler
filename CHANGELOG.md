@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — a `resume` row in the token log; the slot rule documented and pinned
+
+#### 2026-12-13
+
+- A reply that the engine took out of its running batch and added again gets a
+  row `{"event": "resume", "token_index": k}` in its token log, before token
+  `k`. vLLM does this when it preempts a reply because the KV cache is full.
+  The reply's tokens and rows were already kept; what was not recorded is that
+  the sampler state of the reply is rebuilt at that point. A reader that skips
+  rows with an `event` field, as the README asks, is not affected, and the
+  layout version stays 2. A reply that comes back from a freeze with its state
+  gets no such row.
+- The qr-server profile now describes how a study and people share the engine:
+  the study fills every slot, and a person's request takes the next slot that a
+  research reply frees (vLLM's priority queue; research sends the higher
+  `priority`). The freeze stays in the tree and is off on the box.
+  `tests/test_engines/test_vllm_slot_rule.py` pins the queue's behaviour on
+  vLLM's real scheduler.
+- The profile also says what to watch: when the KV cache is full vLLM preempts
+  a research reply, and with four steps out at once it can add the reply again
+  before its last tokens have returned (seen on vLLM 0.24.0's scheduler; the
+  workers were not observed). Size the slots below the engine's KV capacity and
+  watch `vllm:num_preemptions_total`.
+- Fixed: the log line of a reply coming back from a freeze carried the event
+  name `freeze` instead of `entropy.request.thawed`.
+
 ### Changed — the token log, the amplifier's constant and what the engine says of itself
 
 #### 2026-12-13

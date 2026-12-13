@@ -15,7 +15,6 @@ engine's environment from a scratch copy of the repository.
 from __future__ import annotations
 
 import itertools
-import json
 from collections import defaultdict, deque
 from typing import TYPE_CHECKING, Any
 
@@ -40,26 +39,6 @@ _BLOCK_SIZE = 16
 _BATCHED_TOKENS = 512
 #: Steps the box's engine has out at once: one per pipeline stage.
 _PIPELINE = 4
-
-
-@pytest.fixture(scope="module")
-def model_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """A model folder with a config and nothing else: enough for a scheduler."""
-    folder = tmp_path_factory.mktemp("model")
-    config = {
-        "architectures": ["GPT2LMHeadModel"],
-        "model_type": "gpt2",
-        "n_ctx": 2048,
-        "n_embd": 8,
-        "n_head": 1,
-        "n_layer": 1,
-        "n_positions": 2048,
-        "vocab_size": 128,
-        "bos_token_id": 0,
-        "eos_token_id": 0,
-    }
-    (folder / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    return folder
 
 
 @pytest.fixture(autouse=True)

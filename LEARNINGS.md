@@ -146,6 +146,18 @@ than discovering renames in production tracebacks.
 - `update_state` of a logits processor runs on every pipeline rank; only the
   last rank samples. Anything a logits processor writes to a shared file is
   written once per rank.
+- Putting a person first needs no scheduler of our own when a person may wait
+  for a slot: vLLM's priority queue gives a freed slot to the lowest
+  `priority`, and with equal numbers to the earliest arrival. So research must
+  send a higher number than every interactive client, not merely the default.
+  `test_vllm_slot_rule.py` pins this.
+- vLLM's own preemption (KV cache full) takes the highest `priority` number,
+  latest arrival first. With four steps out at once it added the preempted
+  reply again one step later, telling the worker of two more output tokens
+  than its token list held, and preempted it again two steps after that. With
+  one or two steps out it did not. Seen on the real scheduler stepped without
+  a model; what the workers compute was not observed. A preemption is silent
+  for the client, which is why the token log now has a `resume` row.
 
 ### Sampling hot-path perf tranche (2026-07)
 
