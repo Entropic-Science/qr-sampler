@@ -13,8 +13,8 @@ tests pin the behaviour the deployment counts on, on vLLM's real scheduler
 * with equal priorities it goes to the one that arrived first, which is why
   research must send a higher number than any interactive client;
 * a running reply is never interrupted for a waiting one;
-* the requests in flight never exceed the slots, so a chat adds no load the
-  streams were not measured with.
+* the requests in flight never exceed the slots, so a chat replaces a research
+  reply and never runs on top of them.
 
 Skipped where vLLM is not installed.
 """
