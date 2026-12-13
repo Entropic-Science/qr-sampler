@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -317,9 +318,12 @@ class TestPipelineDelegation:
         assert any("QR_PRESET=qthought_think" in r.getMessage() for r in caplog.records)
 
     def test_close_delegates_to_pipeline(self) -> None:
-        """close() delegates to pipeline.close()."""
+        """close() delegates to pipeline.close(), once."""
         adapter = _make_adapter()
-        adapter.close()  # Should not raise.
+        pipeline = adapter.get_pipeline()
+        with patch.object(pipeline, "close", wraps=pipeline.close) as spy:
+            adapter.close()
+        spy.assert_called_once_with()
 
     def test_close_idempotent(self) -> None:
         """close() can be called multiple times safely."""
@@ -616,9 +620,31 @@ class TestUpdateState:
 class TestValidateParams:
     """Test validate_params() classmethod."""
 
-    def test_valid_extra_args(self) -> None:
-        """Valid qr_ keys pass validation."""
-        params = MockSamplingParams(extra_args={"qr_top_k": 100})
+    @pytest.mark.parametrize(
+        "extra_args",
+        [
+            pytest.param({"qr_top_k": 100}, id="valid_qr_key"),
+            pytest.param({}, id="empty"),
+            pytest.param(None, id="missing"),
+            pytest.param({"qr_preset": "creative_sampling"}, id="preset_creative_sampling"),
+            pytest.param({"qr_preset": "normal_t1"}, id="preset_normal_t1"),
+            pytest.param(
+                {"qr_preset": "creative_sampling", "qr_hvh_t_base": 1.2},
+                id="preset_with_overrides",
+            ),
+        ],
+    )
+    def test_accepted_extra_args_pass(self, extra_args: dict[str, Any] | None) -> None:
+        """Valid qr_ keys, empty or missing extra_args, and known presets pass.
+
+        Regression guard for the preset cases: validate_params is vLLM's
+        pre-batch validation hook. Without preset awareness it would reject
+        every request that opts into a preset via
+        ``extra_args={"qr_preset": "..."}``, breaking the documented
+        per-request preset flow (README curl example, Open WebUI UserValves
+        toggle, Python client examples).
+        """
+        params = MockSamplingParams(extra_args=extra_args)
         VLLMAdapter.validate_params(params)
 
     def test_invalid_key_raises(self) -> None:
@@ -632,38 +658,6 @@ class TestValidateParams:
         params = MockSamplingParams(extra_args={"qr_grpc_server_address": "foo"})
         with pytest.raises(ConfigValidationError):
             VLLMAdapter.validate_params(params)
-
-    def test_empty_extra_args(self) -> None:
-        """Empty extra_args passes validation."""
-        params = MockSamplingParams(extra_args={})
-        VLLMAdapter.validate_params(params)
-
-    def test_no_extra_args(self) -> None:
-        """Missing extra_args passes validation."""
-        params = MockSamplingParams(extra_args=None)
-        VLLMAdapter.validate_params(params)
-
-    def test_qr_preset_accepted(self) -> None:
-        """A known qr_preset must pass validation.
-
-        Regression guard: validate_params is vLLM's pre-batch validation
-        hook. Without preset awareness it would reject every request that
-        opts into a preset via ``extra_args={"qr_preset": "..."}``,
-        breaking the documented per-request preset flow (README curl
-        example, Open WebUI UserValves toggle, Python client examples).
-        """
-        params = MockSamplingParams(extra_args={"qr_preset": "creative_sampling"})
-        VLLMAdapter.validate_params(params)
-
-        params = MockSamplingParams(extra_args={"qr_preset": "normal_t1"})
-        VLLMAdapter.validate_params(params)
-
-    def test_qr_preset_with_extra_overrides_accepted(self) -> None:
-        """A preset alongside per-request overrides must pass validation."""
-        params = MockSamplingParams(
-            extra_args={"qr_preset": "creative_sampling", "qr_hvh_t_base": 1.2},
-        )
-        VLLMAdapter.validate_params(params)
 
     def test_unknown_qr_preset_raises(self) -> None:
         """Unknown preset name fails with a helpful error message."""

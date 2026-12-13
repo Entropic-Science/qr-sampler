@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 
@@ -400,9 +401,12 @@ class TestPipelineClose:
     """Test pipeline resource cleanup."""
 
     def test_close_delegates_to_source(self) -> None:
-        """close() delegates to entropy source."""
+        """close() delegates to the entropy source's close(), once."""
         pipeline = _make_pipeline()
-        pipeline.close()  # Should not raise.
+        source = pipeline.entropy_source
+        with patch.object(source, "close", wraps=source.close) as spy:
+            pipeline.close()
+        spy.assert_called_once_with()
 
     def test_close_idempotent(self) -> None:
         """close() can be called multiple times safely."""

@@ -92,11 +92,28 @@ class TestCdfFastPathEquivalence:
         probs[live] = weights / weights.sum()
         self._compare_all_draws(probs)
 
-    def test_small_vocab_skips_fast_path(self) -> None:
-        """Below the threshold the original path runs unconditionally."""
+    def test_small_vocab_skips_fast_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Below the threshold the original path runs unconditionally.
+
+        The fast path is the only caller of ``np.argpartition`` inside
+        ``_cdf_select``; with it raising, a small vocab must still select,
+        while a vocab at the threshold must reach it (so the patch is live).
+        """
+
+        class _FastPathTakenError(Exception):
+            pass
+
+        def _raise(*_args: object, **_kwargs: object) -> None:
+            raise _FastPathTakenError
+
         rng = np.random.default_rng(11)
-        probs = _softmax(rng.normal(size=256))
-        self._compare_all_draws(probs)
+        small = _softmax(rng.normal(size=256))
+        at_threshold = _softmax(rng.normal(size=selector_module._CDF_FAST_MIN_VOCAB))
+        monkeypatch.setattr(selector_module.np, "argpartition", _raise)
+        for u in self.U_DRAWS:
+            TokenSelector._cdf_select(small, u)
+        with pytest.raises(_FastPathTakenError):
+            TokenSelector._cdf_select(at_threshold, 0.5)
 
     def test_select_end_to_end_equivalence(self) -> None:
         """Full select() pipeline agrees fast-vs-slow (creative-preset shape)."""
