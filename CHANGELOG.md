@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — the qr-server profile keeps four spare slots for people
+
+#### 2026-12-13
+
+- The profile's rule for sharing the engine is now: the engine has the study's
+  streams plus four slots (`SHARED_MAX_NUM_SEQS = QR_EVALS_MAX_INFLIGHT + 4`),
+  so a person's request starts at once and the study keeps every stream; a
+  fifth request at the same time waits for the next slot that frees, ahead of
+  research. It replaces "the study fills every slot" of the entry below. The
+  documents describe the three layers that put a person first (the engine's
+  slots, its priority queue, the card lock of Qbert0G) and what guards a study
+  on each. No engine code changed.
+- `tests/test_engines/test_vllm_slot_rule.py` pins the spare slots on vLLM's
+  real scheduler: a person starts in the next step and no reply gives way; the
+  study's replies never wait while people fit in the spare slots; one person
+  more waits and takes the next freed slot before the study does.
+- `GET /health/entropy` has a new block `engine`:
+  `{"max_num_seqs": n, "scheduling_policy": "priority", "freeze": false}`, the
+  engine's slots, the order of its queue and whether it runs the freeze
+  scheduler. The sampler writes them when it is built
+  (`QR_SAMPLER_ENGINE_FILE`, default `<tempdir>/qr_sampler_engine_info.json`).
+  vLLM publishes none of them, and the rule above depends on numbers set in
+  two services: a client can now check them instead of trusting them.
+
 ### Added — a `resume` row in the token log; the slot rule documented and pinned
 
 #### 2026-12-13

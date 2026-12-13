@@ -17,7 +17,12 @@ import pytest
 
 from qr_sampler.config.log_args import TokenLogArgError, parse_log_args, parse_request_class
 from qr_sampler.engines.vllm import freeze as freeze_mod
-from qr_sampler.engines.vllm.adapter import VLLMAdapter, _freeze_enabled, _RequestState
+from qr_sampler.engines.vllm.adapter import (
+    VLLMAdapter,
+    _freeze_enabled,
+    _RequestState,
+    engine_settings,
+)
 from qr_sampler.engines.vllm.freeze import FreezeWriter, ParkedReplies
 from tests.test_engines.test_reply_identity import (
     _FakeServerSource,
@@ -70,6 +75,46 @@ def _rows(path: Path) -> list[dict[str, Any]]:
 
 
 _RESEARCH = {"qr_request_id": "arm/q/7", "qr_request_class": "research", "qr_token_log": True}
+
+
+class TestEngineSettings:
+    """What the sampler reports of the engine it runs in (``GET /health/entropy``, ``engine``)."""
+
+    @pytest.mark.parametrize(
+        ("scheduler_cls", "freeze"),
+        [(None, False), ("qr_sampler.engines.vllm.scheduler.YieldingScheduler", True)],
+    )
+    def test_slots_policy_and_freeze_are_read_from_the_config(
+        self, scheduler_cls: Any, freeze: bool
+    ) -> None:
+        config = SimpleNamespace(
+            scheduler_config=SimpleNamespace(
+                max_num_seqs=16, policy="priority", scheduler_cls=scheduler_cls
+            )
+        )
+        assert engine_settings(config) == {
+            "max_num_seqs": 16,
+            "scheduling_policy": "priority",
+            "freeze": freeze,
+        }
+
+    def test_a_config_without_them_gives_none(self) -> None:
+        nothing = {"max_num_seqs": None, "scheduling_policy": None, "freeze": False}
+        assert engine_settings(None) == nothing
+        assert engine_settings(SimpleNamespace(scheduler_config=SimpleNamespace())) == nothing
+
+    def test_the_adapter_writes_them_when_it_is_built(self, registry: Path) -> None:
+        from qr_sampler.telemetry.status_file import read_engine_info
+
+        assert read_engine_info() is None
+        adapter = _make_adapter(entropy_prefetch="false")
+        try:
+            info = read_engine_info()
+        finally:
+            adapter.close()
+        assert info is not None
+        assert {"max_num_seqs", "scheduling_policy", "freeze"} <= set(info)
+        assert info["freeze"] is False
 
 
 class TestEnabled:

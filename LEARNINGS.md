@@ -146,6 +146,13 @@ than discovering renames in production tracebacks.
 - `update_state` of a logits processor runs on every pipeline rank; only the
   last rank samples. Anything a logits processor writes to a shared file is
   written once per rank.
+- "A person first" is three layers, and they are sized together: the engine's
+  slots (the study's streams plus spare ones, so a person starts at once), the
+  engine's queue (`priority`, for the request beyond the spare slots), and the
+  card lock of Qbert0G (interactive draws before research draws). An empty
+  slot costs nothing; what a person's reply costs is speed of every reply in
+  flight and one more reader on a card, so the study's draw size is measured
+  with the spare slots busy.
 - Putting a person first needs no scheduler of our own when a person may wait
   for a slot: vLLM's priority queue gives a freed slot to the lowest
   `priority`, and with equal numbers to the earliest arrival. So research must

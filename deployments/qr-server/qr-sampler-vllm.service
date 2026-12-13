@@ -108,11 +108,12 @@ StateDirectory=qr-sampler
 # `module.callable` (rsplit on '.'), NOT `module:callable` — the wrong form
 # crashes the server only AFTER minutes of engine init.
 #
-# A study fills every slot (the evals harness keeps SHARED_MAX_NUM_SEQS replies
-# in flight) and nothing is frozen: a person's request waits for the next
-# research reply to end and takes its slot, because it sends a lower priority
-# than research does. README "Interactive first: a person's request takes the
-# next free slot" has the rule, the priorities and the caution about the KV
+# While a study runs, SHARED_MAX_NUM_SEQS is the number of replies the evals
+# harness keeps in flight plus four spare slots, and nothing is frozen: a
+# person's request starts at once in a spare slot, and a fifth at the same time
+# waits for the next slot that frees, ahead of research, because it sends a
+# lower priority than research does. README "Interactive first: spare slots,
+# then the queue" has the rule, the priorities and the caution about the KV
 # cache.
 #
 # $QR_SCHEDULER_ARGS (profile .env, empty by default and on the box) is the

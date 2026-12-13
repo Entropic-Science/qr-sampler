@@ -201,9 +201,10 @@ lock.
   draw card to contend for, a big running batch is pure throughput. Do **not**
   run 16 against the quantum draw card: the extra sequences just queue on the
   card lock and add latency.
-- **While a study runs** the value is the study's own: as many slots as the
-  evals harness keeps replies in flight, at the draw size that was measured for
-  that number of streams. The next section says why the two are equal.
+- **While a study runs** the value is the study's own: the number of replies
+  the evals harness keeps in flight, plus four spare slots for people, at the
+  draw size that was measured for that load. "Interactive first: spare slots,
+  then the queue" below has the rule.
 
 ## `QR_PREINIT_ENTROPY_SOURCES`
 
@@ -447,28 +448,44 @@ For PRNG-vs-QRNG study sessions, flip `provenance.strict: true` in
 of logging-and-serving — a study arm must never contain unattributable bytes.
 Ship-state is `false` (availability over auditability for day-to-day serving).
 
-## Interactive first: a person's request takes the next free slot
+## Interactive first: spare slots, then the queue
 
-This is the rule for the box, decided on 13 December 2026. A study fills the engine: the
-evals harness keeps as many replies in flight as the engine has slots
-(`QR_EVALS_MAX_INFLIGHT` equal to `SHARED_MAX_NUM_SEQS`). A request from a
-person (the chat, an API key) that arrives while every slot is busy waits until
-one research reply ends, takes that slot, and frees it when its own reply is
-done. The research stream that would have used the slot starts its next reply
-later, and that is the whole effect on the study: no running reply is
-interrupted, and the engine never carries more replies than it has slots, so a
-chat adds no load on the GPUs beyond what the streams were measured with.
+This is the rule for the box, decided on 13 December 2026. A study and the
+people who use the engine share it under one rule on three layers: a person
+goes first, research gives way, and no reply that is running is touched.
 
-The cards are a little different. A study runs some of its streams on the
-cards and the others on pseudo-random bytes. A chat that draws from the cards
-and takes the slot of a pseudo-random reply is one card reader more than the
-study's own, for as long as it runs. It draws at its own, smaller draw size, so
-the excess is a fraction of one study stream. The draw size of a study should
-leave that much room.
+| Layer | What a person's request gets | What does it | Set in |
+|-------|------------------------------|--------------|--------|
+| The engine's slots | a free slot at once, for up to four requests | `--max-num-seqs` is the study's streams plus four | `SHARED_MAX_NUM_SEQS` here, `QR_EVALS_MAX_INFLIGHT` in qr-llm-evals |
+| The engine's queue | the next slot that frees, when the four are taken | vLLM's `--scheduling-policy priority` and the `priority` of each request | the table further down |
+| The cards | its draw before a research draw that waits for the same card | Qbert0G's card lock, by the draw's `request_class` | nothing to set |
 
-Nothing of qr-sampler does this. It is vLLM's own queue under
-`--scheduling-policy priority` and the `priority` each client sends with its
-request, the lowest number first:
+None of it is code of qr-sampler in the engine. The freeze scheduler of the
+next section is not part of it.
+
+**The slots.** The evals harness keeps `QR_EVALS_MAX_INFLIGHT` replies in
+flight and never more. The engine has four slots beyond that:
+
+```
+SHARED_MAX_NUM_SEQS = QR_EVALS_MAX_INFLIGHT + 4
+```
+
+The two numbers are in two files of two services. So that a client need not
+trust them to agree, `GET /health/entropy` reports the engine's side (`engine`,
+below).
+
+Nobody uses the four while nobody asks, and an empty slot costs nothing. A
+request from a person (the chat, an API key) starts in the engine's next step.
+The study keeps every one of its streams. All replies in flight share the
+GPUs, so each is somewhat slower for as long as the person's reply runs. Four
+slots hold, for example, two compare sends of the chat, which are two requests
+each.
+
+**The queue.** A fifth request at the same time waits in vLLM's queue and takes
+the next slot that frees, whoever held it. If that was a reply of the study,
+the stream of the study that asks next waits in turn, and the study has all its
+streams back when the people are down to four. The `priority` each client
+sends decides the order, the lowest number first:
 
 | Client | Where its `priority` is set | Must be |
 |--------|-----------------------------|---------|
@@ -479,46 +496,64 @@ request, the lowest number first:
 A client that sends none has 0. With equal numbers the queue goes by arrival,
 so a research request that was already waiting would get the free slot before
 the person: research therefore needs the higher number, and 0 is not enough
-beside an API key at 0.
+beside an API key at 0. The same number decides who gives way when the KV
+cache is full (below).
 
-How long the person waits: until the next research reply ends. With `n`
-streams whose replies take `m` seconds on average that is about `m / n` on
-average. The worst case is the start of an eval of long replies, when every
-stream has just begun one: then it is the length of the shortest of them.
+What a waiting client sees is an open stream with no token yet. The engine
+counts waiting requests in `vllm:num_requests_waiting` on `/metrics`. A client
+that gives up on a silent stream should read that gauge first: a request that
+waits for a slot is not a hung engine.
 
-What a client sees while it waits: an open stream with no token yet. The
-engine counts waiting requests in `vllm:num_requests_waiting` on `/metrics`. A
-client that gives up on a silent stream should read that gauge first: a request
-that waits for a slot is not a hung engine.
+**The cards.** A study runs at most half its streams on the cards and the
+others on pseudo-random bytes. A person's reply on the quantum lane is one
+card reader more, and there can be four. Qbert0G serves an interactive draw
+before a research draw that waits for the same card, so the person is not held
+up and the research draw waits a little longer. A chat draws at its own,
+smaller size, a read of a few milliseconds. A study's draw size is therefore
+chosen with the four spare slots busy on the quantum lane: at that load no
+research draw may come near the engine's draw timeout.
 
-**Keep the KV cache from running out.** When the KV cache is full vLLM preempts
-a running reply, the highest `priority` number first, so a research reply and
-never the person's. The reply keeps its tokens and its token log, but the state
-the sampler held for it is rebuilt (a stateful temperature strategy starts again
-mid-reply), and with four steps out at once vLLM can add the reply again before
-its last tokens have returned. That was seen on vLLM 0.24.0's scheduler; what
-the workers then compute for it was not observed. Three things guard a study:
+**What people can do to a study.** They can slow it. They cannot change a
+reply: nothing running is interrupted for them, and a research draw that waited
+is still the draw the study asked for. Two things would break that, and each
+has its guard.
+
+*A draw that waits too long.* A draw that times out three times makes its token
+fall back to the labelled fallback source. The guard is the draw size chosen
+as above; behind it, the evals harness generates a reply again when more than
+1% of its tokens fell back.
+
+*A full KV cache.* When the KV cache is full vLLM preempts a running reply, the
+highest `priority` number first, so a research reply and never the person's.
+The reply keeps its tokens and its token log, but the state the sampler held
+for it is rebuilt (a stateful temperature strategy starts again mid-reply), and
+with four steps out at once vLLM can add the reply again before its last tokens
+have returned. That was seen on vLLM 0.24.0's scheduler; what the workers then
+compute for it was not observed. Three things guard a study:
 
 - The engine logs its capacity when it starts (`GPU KV cache size: N tokens`).
-  Slots times the longest prompt plus the largest token limit of the study
-  should stay below it. A chat with a long context counts like any other reply.
+  The study's streams times its longest prompt plus its largest token limit,
+  and what four chats may hold on top, should stay below it.
 - `vllm:num_preemptions_total` on `/metrics` counts preemptions. It should not
   move during a study.
 - The token log of a reply that was taken out and added again has a row
   `{"event": "resume", "token_index": k}` before token `k`, so the replies it
-  happened to can be found and set aside.
+  happened to can be counted and looked at.
 
-`tests/test_engines/test_vllm_slot_rule.py` pins the queue's behaviour on
-vLLM's real scheduler (no model, no GPU): who gets a free slot, that nothing
-running is interrupted, and that the slots are never exceeded. Run it with the
-scheduler tests below after a vLLM upgrade.
+`tests/test_engines/test_vllm_slot_rule.py` pins the engine's part on vLLM's
+real scheduler (no model, no GPU): a person starts in a spare slot at once and
+no reply gives way; the study keeps its streams while people fit in the spare
+slots; beyond them a freed slot goes to the lowest `priority`; nothing running
+is interrupted and the slots are never exceeded. Run it with the scheduler
+tests below after a vLLM upgrade. The card lock's order is Qbert0G's
+(`RankedLock` in its `devices.py`) and is tested there.
 
 ## Interactive first: the freeze of research replies
 
 The freeze is the other way to put a person first: the person never waits, and
 every research reply is stopped between two tokens instead. **It is off on this
-box.** With a study on every slot the slot rule above was chosen (13 December
-2026), because it interrupts no reply. The scheduler stays in the tree, with its
+box.** The rule of the section above was chosen instead (13 December 2026),
+because it interrupts no reply. The scheduler stays in the tree, with its
 tests, for a deployment that wants it.
 
 Every request is `interactive` (a person is waiting) or `research` (nobody
@@ -644,6 +679,17 @@ itself in its latest answer to the default lane. `entropy_server` is `null`
 until that lane has drawn once since the engine started, and `version` is empty
 for a Qbert0G older than the field. The evals harness reads the three at
 readiness and stores them with the run.
+
+And it says how the engine was started, in `engine`:
+`{"max_num_seqs": 16, "scheduling_policy": "priority", "freeze": false}`. These
+are the engine's slots, the order of its queue and whether it runs the freeze
+scheduler, as the sampler found them in the engine's config; vLLM publishes
+none of them itself. A client that keeps a fixed number of replies in flight
+can check with them that the engine leaves the four spare slots, orders its
+queue by priority and does not freeze ("Interactive first: spare slots, then
+the queue"). `engine` is `null` until a sampler has been built, which is at the
+engine's start. The sampler writes it to `QR_SAMPLER_ENGINE_FILE`
+(`/tmp/qr_sampler_engine_info.json` by default).
 
 ## Honest degradation — the cross-process status file
 

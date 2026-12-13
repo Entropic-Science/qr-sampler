@@ -56,6 +56,14 @@ _PERF_DEFAULT_BASENAME = "qr_sampler_perf_status.json"
 _FREEZE_FILE_ENV_VAR = "QR_SAMPLER_FREEZE_FILE"
 _FREEZE_DEFAULT_BASENAME = "qr_sampler_freeze_status.json"
 
+# Fourth channel: what the engine was started with that decides how research
+# and people share it (its slots, its queue policy, whether it freezes),
+# written once by the VLLMAdapter when it is built (model workers) and
+# surfaced as ``engine`` by /health/entropy (APIServer). vLLM publishes none
+# of the three anywhere a client can read.
+_ENGINE_FILE_ENV_VAR = "QR_SAMPLER_ENGINE_FILE"
+_ENGINE_DEFAULT_BASENAME = "qr_sampler_engine_info.json"
+
 
 def _resolve_path(env_var: str, default_basename: str) -> str | None:
     raw = os.environ.get(env_var)
@@ -187,6 +195,21 @@ def write_perf_status(payload: dict[str, Any]) -> bool:
 def read_perf_status() -> dict[str, Any] | None:
     """Read the last sampling-perf aggregate, or ``None`` (miss/disabled)."""
     return _read_json(perf_file_path())
+
+
+def engine_file_path() -> str | None:
+    """Resolve the engine-info path (``QR_SAMPLER_ENGINE_FILE``), or ``None``."""
+    return _resolve_path(_ENGINE_FILE_ENV_VAR, _ENGINE_DEFAULT_BASENAME)
+
+
+def write_engine_info(payload: dict[str, Any]) -> bool:
+    """Atomically persist what the engine was started with. Never raises."""
+    return _write_json(engine_file_path(), payload)
+
+
+def read_engine_info() -> dict[str, Any] | None:
+    """Read what the engine was started with, or ``None`` (miss/disabled)."""
+    return _read_json(engine_file_path())
 
 
 def write_freeze_status(*, interactive_active: bool, research_frozen: int) -> bool:
