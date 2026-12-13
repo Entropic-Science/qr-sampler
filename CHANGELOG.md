@@ -24,7 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   research reply frees (vLLM's priority queue; research sends the higher
   `priority`). The freeze stays in the tree and is off on the box.
   `tests/test_engines/test_vllm_slot_rule.py` pins the queue's behaviour on
-  vLLM's real scheduler.
+  vLLM's real scheduler. A chat never adds a reply beyond the slots; it can
+  add one card reader when it takes the slot of a pseudo-random reply, and the
+  profile says so.
 - The profile also says what to watch: when the KV cache is full vLLM preempts
   a research reply, and with four steps out at once it can add the reply again
   before its last tokens have returned (seen on vLLM 0.24.0's scheduler; the

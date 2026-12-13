@@ -457,8 +457,14 @@ one research reply ends, takes that slot, and frees it when its own reply is
 done. The research stream that would have used the slot starts its next reply
 later, and that is the whole effect on the study: no running reply is
 interrupted, and the engine never carries more replies than it has slots, so a
-chat adds no load on the GPUs or the cards beyond what the streams were
-measured with.
+chat adds no load on the GPUs beyond what the streams were measured with.
+
+The cards are a little different. A study runs some of its streams on the
+cards and the others on pseudo-random bytes. A chat that draws from the cards
+and takes the slot of a pseudo-random reply is one card reader more than the
+study's own, for as long as it runs. It draws at its own, smaller draw size, so
+the excess is a fraction of one study stream. The draw size of a study should
+leave that much room.
 
 Nothing of qr-sampler does this. It is vLLM's own queue under
 `--scheduling-policy priority` and the `priority` each client sends with its
