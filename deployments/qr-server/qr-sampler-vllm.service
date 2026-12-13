@@ -108,8 +108,15 @@ StateDirectory=qr-sampler
 # `module.callable` (rsplit on '.'), NOT `module:callable` — the wrong form
 # crashes the server only AFTER minutes of engine init.
 #
-# $QR_SCHEDULER_ARGS (profile .env, empty by default) is the switch for the
-# freeze of research replies: set it to
+# A study fills every slot (the evals harness keeps SHARED_MAX_NUM_SEQS replies
+# in flight) and nothing is frozen: a person's request waits for the next
+# research reply to end and takes its slot, because it sends a lower priority
+# than research does. README "Interactive first: a person's request takes the
+# next free slot" has the rule, the priorities and the caution about the KV
+# cache.
+#
+# $QR_SCHEDULER_ARGS (profile .env, empty by default and on the box) is the
+# switch for the other way, the freeze of research replies: set it to
 #   --scheduler-cls qr_sampler.engines.vllm.scheduler.YieldingScheduler
 # and, while an interactive request (owui chat, an API key marked interactive,
 # a supervised study session) is generating, every research reply
