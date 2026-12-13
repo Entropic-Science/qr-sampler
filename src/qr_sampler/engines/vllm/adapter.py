@@ -65,6 +65,7 @@ from qr_sampler.logging.token_log import (
     log_path,
     token_log_dir,
 )
+from qr_sampler.telemetry.status_file import write_engine_info
 from qr_sampler.temperature.registry import TemperatureStrategyRegistry
 
 # Formal V1 LogitsProcessor base.
@@ -143,6 +144,26 @@ def _freeze_enabled(vllm_config: Any) -> bool:
     if isinstance(scheduler_cls, type):
         return any(klass.__name__ in SCHEDULER_CLASS_NAMES for klass in scheduler_cls.__mro__)
     return False
+
+
+def engine_settings(vllm_config: Any) -> dict[str, Any]:
+    """What the engine was started with that decides how research and people share it.
+
+    ``max_num_seqs`` is the number of replies the engine runs at once (its
+    slots), ``scheduling_policy`` how it orders the requests that wait
+    (``priority`` or ``fcfs``), ``freeze`` whether it runs the
+    YieldingScheduler. A value the config does not hold is ``None``. A client
+    that keeps a fixed number of replies in flight reads these from
+    ``GET /health/entropy`` to check that the engine leaves room for people.
+    """
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    slots = getattr(scheduler_config, "max_num_seqs", None)
+    policy = getattr(scheduler_config, "policy", None)
+    return {
+        "max_num_seqs": slots if isinstance(slots, int) and not isinstance(slots, bool) else None,
+        "scheduling_policy": str(getattr(policy, "value", policy)) if policy else None,
+        "freeze": _freeze_enabled(vllm_config),
+    }
 
 
 # Sources constructed PER REQUEST by this adapter rather than pre-initialised
@@ -429,6 +450,8 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
         self._parked: ParkedReplies | None = (
             ParkedReplies() if _freeze_enabled(vllm_config) else None
         )
+        # Every worker writes the same facts; the health route serves them.
+        write_engine_info(engine_settings(vllm_config))
 
         # --- Per-row sampling worker pool (perf tranche 2026-07) ---
         # The apply() loop samples each batch row independently (per-request

@@ -728,6 +728,7 @@ Environment-only settings (read outside the config model):
 | Environment variable | Default | Description |
 |---|---|---|
 | `QR_ENTROPY_STATUS_FILE` | `<tempdir>/qr_entropy_status.json` | Cross-process entropy-status file (`telemetry/status_file.py`); empty string disables |
+| `QR_SAMPLER_ENGINE_FILE` | `<tempdir>/qr_sampler_engine_info.json` | Where the sampler writes how the engine was started (slots, queue policy, freeze) for `GET /health/entropy`; empty string disables |
 | `QR_PREINIT_ENTROPY_SOURCES` | `quantum_grpc,system` | Sources the vLLM adapter pre-initialises pipelines for |
 | `QR_TOKEN_LOG_DIR` | unset | Directory for per-request token logs (`logging/token_log.py`). Unset means no request can write one. |
 

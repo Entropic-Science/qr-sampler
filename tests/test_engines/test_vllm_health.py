@@ -320,3 +320,32 @@ class TestFreezeFields:
         sched.schedule()
         payload = build_entropy_health_payload(now=time.time())
         assert (payload["interactive_active"], payload["research_frozen"]) == (True, 1)
+
+
+class TestEngineBlock:
+    """``engine``: the slots, the queue policy and the freeze, for clients that count on them."""
+
+    def test_none_before_a_sampler_has_written_it(self, status_path: Any) -> None:
+        assert build_entropy_health_payload()["engine"] is None
+        _write_status(status_path, {"currently_degraded": False, "updated_at": 1.0})
+        assert build_entropy_health_payload()["engine"] is None
+
+    def test_what_the_sampler_wrote_is_served(self, status_path: Any) -> None:
+        from qr_sampler.telemetry.status_file import write_engine_info
+
+        write_engine_info({"max_num_seqs": 16, "scheduling_policy": "priority", "freeze": False})
+        expected = {"max_num_seqs": 16, "scheduling_policy": "priority", "freeze": False}
+        assert build_entropy_health_payload()["engine"] == expected
+        # With and without an entropy status: the block does not depend on it.
+        _write_status(status_path, {"currently_degraded": False, "updated_at": 1.0})
+        assert build_entropy_health_payload()["engine"] == expected
+
+    def test_a_value_of_the_wrong_kind_is_not_passed_on(self, status_path: Any) -> None:
+        from qr_sampler.telemetry.status_file import write_engine_info
+
+        write_engine_info({"max_num_seqs": "many", "scheduling_policy": 3, "freeze": "yes"})
+        assert build_entropy_health_payload()["engine"] == {
+            "max_num_seqs": None,
+            "scheduling_policy": None,
+            "freeze": False,
+        }

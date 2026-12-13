@@ -49,6 +49,13 @@ Payload contract (shape consumed by the OWUI-side readers):
   its first answer since the engine started. ``version`` is ``""`` from a
   server older than the field. With the two keys above this is what a client
   records to say which sampler and which entropy server it ran against.
+* ``engine`` — ``{"max_num_seqs": int, "scheduling_policy": str, "freeze":
+  bool}``: how many replies the engine runs at once, how it orders the
+  requests that wait, and whether it runs the YieldingScheduler, as the
+  sampler found them in the engine's config when it was built. ``None``
+  before a sampler has written them. A client that keeps a fixed number of
+  replies in flight checks against it that the engine leaves slots for
+  people.
 * ``interactive_active`` — ``True`` while an interactive request is running
   or waiting and research yields to it, ``False`` when none is, ``None`` when
   the engine does not run the YieldingScheduler (no ``--scheduler-cls``) or
@@ -66,6 +73,7 @@ from typing import Any
 
 from qr_sampler.logging.token_log import TOKEN_LOG_VERSION
 from qr_sampler.telemetry.status_file import (
+    read_engine_info,
     read_entropy_status,
     read_freeze_status,
     read_perf_status,
@@ -99,6 +107,28 @@ def freeze_fields(now: float) -> dict[str, Any]:
     frozen = status.get("research_frozen")
     count = frozen if isinstance(frozen, int) and not isinstance(frozen, bool) else 0
     return {"interactive_active": active, "research_frozen": max(0, count) if active else 0}
+
+
+def engine_fields() -> dict[str, Any]:
+    """``engine``: the engine's slots, queue policy and freeze, or ``None``.
+
+    Only values of the expected kind are passed on, so a client can rely on
+    an integer, a string and a boolean, or ``None`` for one not known.
+    """
+    info = read_engine_info()
+    if not isinstance(info, dict):
+        return {"engine": None}
+    slots = info.get("max_num_seqs")
+    policy = info.get("scheduling_policy")
+    return {
+        "engine": {
+            "max_num_seqs": (
+                slots if isinstance(slots, int) and not isinstance(slots, bool) else None
+            ),
+            "scheduling_policy": policy if isinstance(policy, str) else None,
+            "freeze": info.get("freeze") is True,
+        }
+    }
 
 
 def component_fields(status: Any) -> dict[str, Any]:
@@ -139,7 +169,7 @@ def build_entropy_health_payload(now: float | None = None) -> dict[str, Any]:
 
     status = read_entropy_status()
     perf = read_perf_status()
-    freeze = {**freeze_fields(now), **component_fields(status)}
+    freeze = {**freeze_fields(now), **component_fields(status), **engine_fields()}
 
     if not isinstance(status, dict):
         return {
