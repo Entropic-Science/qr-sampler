@@ -260,6 +260,9 @@ class QuantumGrpcSource(EntropySource):
         # the FIRST quota log whenever the host booted less than
         # _QUOTA_LOG_THROTTLE_S ago (fresh CI runners, fresh VMs).
         self._last_quota_log_monotonic: float = float("-inf")
+        # The last refusal of the server's quota, for /health/entropy; None
+        # until there has been one.
+        self.last_refusal: dict[str, Any] | None = None
         self._quota_max_bytes_per_request = config.qrng_max_bytes_per_request
         self._quota_max_requests_per_minute = config.qrng_max_requests_per_minute
         self._quota_max_bytes_per_day = config.qrng_max_bytes_per_day
@@ -519,7 +522,19 @@ class QuantumGrpcSource(EntropySource):
                     exc,
                 )
 
-        # All retries exhausted.
+        # All retries exhausted. A quota refusal (RESOURCE_EXHAUSTED) is the
+        # server answering, not failing: it says nothing about the server's
+        # health, so it never counts towards opening the circuit. It is kept
+        # as the last refusal, which /health/entropy reports.
+        if _is_quota_exhausted(last_error):
+            self.last_refusal = {
+                "code": "RESOURCE_EXHAUSTED",
+                "message": str(last_error),
+                "at": time.time(),
+            }
+            raise EntropyUnavailableError(
+                f"gRPC {what} refused by the server's quota: {last_error}"
+            ) from last_error
         window = self._breaker.note_failure()
         if window is not None:
             logger.warning(
@@ -878,6 +893,7 @@ class QuantumGrpcSource(EntropySource):
             "circuit_open": self._breaker.circuit_open,
             "p99_ms": round(self._breaker.p99_ms, 2),
             "consecutive_failures": self._breaker.consecutive_failures,
+            "last_refusal": self.last_refusal,
             "latency_samples": self._breaker.latency_sample_count,
             "prefetch_fired": self._prefetch_fired,
             "prefetch_hits": self._prefetch_hits,

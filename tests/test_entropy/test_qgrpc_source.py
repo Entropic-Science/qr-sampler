@@ -652,6 +652,24 @@ class TestQuotaExhaustedClassification:
         finally:
             source.close()
 
+    def test_quota_refusals_never_open_the_circuit_and_the_last_is_reported(self) -> None:
+        """A refusal is the server answering: health names it, the breaker ignores it."""
+        handle = AsyncMock(side_effect=FakeRpcError("RESOURCE_EXHAUSTED"))
+        source, _ = make_mocked_source(
+            unary_handle=handle, ensure=False, grpc_mode="unary", grpc_retry_count=0
+        )
+        try:
+            assert source.health_check()["last_refusal"] is None
+            for _ in range(make_config().cb_max_consecutive_failures + 2):
+                with pytest.raises(EntropyUnavailableError, match="refused by the server's quota"):
+                    source.get_random_bytes(100)
+            health = source.health_check()
+            assert health["circuit_open"] is False
+            assert health["consecutive_failures"] == 0
+            assert health["last_refusal"]["code"] == "RESOURCE_EXHAUSTED"
+        finally:
+            source.close()
+
     def test_sample_count_above_request_cap_warns_at_init(self, caplog: Any) -> None:
         cap = make_config().qrng_max_bytes_per_request
         with caplog.at_level("WARNING", logger="qr_sampler"):

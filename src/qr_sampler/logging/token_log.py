@@ -10,8 +10,10 @@ The file is ``<dir>/<request_id>.jsonl`` with ``/`` in the id replaced by
 created::
 
     {"event": "header", "log_version": 2, "sampler_version": "...",
-     "entropy_source": "quantum_grpc"}
+     "entropy_source": "quantum_grpc", "request_id": "..."}
 
+``request_id`` is the ``qr_request_id`` the file was written for, so a reader
+can refuse a log that a name collision gave it from another request.
 ``log_version`` is :data:`TOKEN_LOG_VERSION`. It is raised when a key of a
 token row is removed or changes meaning, so a reader can refuse a log it would
 misread instead of storing nulls. ``sampler_version`` is the installed
@@ -151,18 +153,21 @@ def log_path(directory: Path, request_id: str) -> Path:
     return directory / (request_id.replace("/", "__") + ".jsonl")
 
 
-def header_row(entropy_source: str | None) -> dict[str, Any]:
+def header_row(entropy_source: str | None, request_id: str | None = None) -> dict[str, Any]:
     """The first line of a token log.
 
     Args:
         entropy_source: The source the request was routed to (its resolved
             ``qr_entropy_source_type``), or ``None`` when the caller has none.
+        request_id: The ``qr_request_id`` the log is written for, or ``None``
+            when the caller has none.
     """
     return {
         "event": HEADER_EVENT,
         "log_version": TOKEN_LOG_VERSION,
         "sampler_version": __version__,
         "entropy_source": entropy_source,
+        "request_id": request_id,
     }
 
 
@@ -288,9 +293,12 @@ class TokenLogWriter:
         entropy_source: The source the request was routed to, for the header.
     """
 
-    def __init__(self, path: Path, *, entropy_source: str | None = None) -> None:
+    def __init__(
+        self, path: Path, *, entropy_source: str | None = None, request_id: str | None = None
+    ) -> None:
         self.path = path
         self._entropy_source = entropy_source
+        self._request_id = request_id
         self._lock = threading.Lock()
         self._offsets: list[int] = []
         self._file: BinaryIO | None = None
@@ -327,7 +335,7 @@ class TokenLogWriter:
             # Truncating here is what restarts a reused request id at token 0.
             handle: BinaryIO = open(self.path, "wb")  # noqa: SIM115 - closed in close()
             self._file = handle
-            handle.write(_encode(header_row(self._entropy_source)))
+            handle.write(_encode(header_row(self._entropy_source, self._request_id)))
             return handle
         # The request was sampled before (by a writer that is gone: the
         # engine preempted it and added it again). Its rows stay.

@@ -361,7 +361,10 @@ class QRSamplerConfig(BaseSettings):
         description="Rolling latency window size for P99 computation",
     )
     cb_min_timeout_ms: float = Field(
-        default=5.0,
+        # 50 ms: a draw of 81,920 raw bytes on a local entropy server takes
+        # tens of milliseconds, so the former 5 ms floor let a fast window cut
+        # ordinary draws off and send them to the fallback source.
+        default=50.0,
         description="Minimum adaptive timeout in milliseconds",
     )
     cb_timeout_multiplier: float = Field(
