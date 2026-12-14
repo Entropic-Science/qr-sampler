@@ -343,15 +343,24 @@ class QRSamplerConfig(BaseSettings):
 
     qrng_max_bytes_per_request: int = Field(
         default=35_200,
-        description="QRNG service per-request byte quota (RESOURCE_EXHAUSTED beyond it)",
+        description=(
+            "The QRNG service's documented per-request byte quota. Not enforced here: "
+            "it is only named in a warning and in the log of a refusal"
+        ),
     )
     qrng_max_requests_per_minute: int = Field(
         default=500,
-        description="QRNG service request-rate quota per minute",
+        description=(
+            "The QRNG service's documented requests per minute. Not enforced here: "
+            "it is only named in the log of a refusal"
+        ),
     )
     qrng_max_bytes_per_day: int = Field(
         default=500 * 1024 * 1024,
-        description="QRNG service daily byte quota",
+        description=(
+            "The QRNG service's documented daily byte quota. Not enforced here: "
+            "it is only named in the log of a refusal"
+        ),
     )
 
     # --- Circuit Breaker (NOT per-request overridable) ---

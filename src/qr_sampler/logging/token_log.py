@@ -53,6 +53,12 @@ and ``z_sliding`` (both, whichever drove the sampling; ``null`` where the
 server sent none), ``ref_fingerprint``, ``ref_window`` and ``ref_fill``. A
 fallback token's row carries none of these keys.
 
+A token whose bytes the entropy server conditioned also carries
+``conditioning``: the canonical string of what was applied (for example
+``aes128;00000000000000000000000000000000;88``, the mode, the key and the
+discarded bits of each block). A raw token, a server-draw token and a
+fallback token have no such key, so their rows keep their exact shape.
+
 The first token's row (``token_index`` 0) also carries ``top_entries``: the
 candidates after temperature and truncation as ``[token_id, probability]``
 pairs in descending probability, cut at the smallest set holding
