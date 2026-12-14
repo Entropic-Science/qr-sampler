@@ -460,8 +460,7 @@ goes first, research gives way, and no reply that is running is touched.
 | The engine's queue | the next slot that frees, when the four are taken | vLLM's `--scheduling-policy priority` and the `priority` of each request | the table further down |
 | The cards | its draw before a research draw that waits for the same card | Qbert0G's card lock, by the draw's `request_class` | nothing to set |
 
-None of it is code of qr-sampler in the engine. The freeze scheduler of the
-next section is not part of it.
+None of it is code of qr-sampler in the engine.
 
 **The slots.** The evals harness keeps `QR_EVALS_MAX_INFLIGHT` replies in
 flight and never more. The engine has four slots beyond that:
@@ -548,113 +547,15 @@ is interrupted and the slots are never exceeded. Run it with the scheduler
 tests below after a vLLM upgrade. The card lock's order is Qbert0G's
 (`RankedLock` in its `devices.py`) and is tested there.
 
-## Interactive first: the freeze of research replies
+## Interactive first: the freeze of research replies (archived)
 
-The freeze is the other way to put a person first: the person never waits, and
-every research reply is stopped between two tokens instead. **It is off on this
-box.** The rule of the section above was chosen instead (13 December 2026),
-because it interrupts no reply. The scheduler stays in the tree, with its
-tests, for a deployment that wants it.
-
-Every request is `interactive` (a person is waiting) or `research` (nobody
-is), by its `qr_request_class` in `vllm_xargs`. A request that sends no class is
-interactive, so a client from before this change is never frozen. The class is
-a log argument like `qr_request_id`: it never enters the sampler configuration
-and changes no config hash and nothing that is sampled. It reaches Qbert0G as
-the draw context's `request_class`.
-
-`--scheduling-policy priority` only orders the waiting queue: an interactive
-request gets ahead of waiting research, but running research keeps running
-beside it. The freeze goes further. With
-
-```
-QR_SCHEDULER_ARGS=--scheduler-cls qr_sampler.engines.vllm.scheduler.YieldingScheduler
-```
-
-in the profile `.env`, while any interactive request is running or waiting the
-engine preempts every running research request (vLLM's own preemption: the
-reply keeps its tokens, gives up its KV cache and waits) and admits no new one.
-When no interactive request is left the research replies come back, vLLM
-recomputes their prefix and each continues at its next token. So a reply is
-frozen between two tokens, every research reply is treated the same way in the
-same step whatever its arm, source or card, and with no interactive traffic (or
-no research) the engine schedules exactly as without the flag.
-
-**The flag is the switch.** `QR_SCHEDULER_ARGS` empty (the default) means no
-freeze and no other change. The flag always names `YieldingScheduler`. On an
-engine that schedules asynchronously (vLLM's default, and this box's) it builds
-on vLLM's `AsyncScheduler`, otherwise on `Scheduler`: the choice vLLM makes
-itself when no class is named.
-
-**vLLM 0.24.x is the supported line.** The scheduler extends vLLM internals that
-are not a public API: `schedule`, `update_from_output`, `_preempt_request`,
-`_free_request`, the queues `running`, `waiting` and `skipped_waiting`, and
-`preempted_req_ids` and `total_num_scheduled_tokens` of `SchedulerOutput`. They
-were read from vLLM 0.24.0. The scheduler refuses to start on a vLLM that lacks
-one of them, and logs a warning on any other release line. Before turning the
-flag on, and after every vLLM upgrade, run its tests in the engine's
-environment from a scratch copy of the repository (never from the installed
-checkout):
-
-```
-QR_ENTROPY_STATUS_FILE= QR_SAMPLER_PERF_FILE= CUDA_VISIBLE_DEVICES= \
-  python -m pytest tests/test_engines/test_vllm_scheduler.py \
-                   tests/test_engines/test_vllm_scheduler_real.py
-```
-
-The first file holds the contract with the installed vLLM, the second builds
-vLLM's real scheduler from a config and steps it (no model, no GPU, a few
-seconds). Both skip where vLLM is not installed, so a run that reports them
-skipped has checked nothing. The suite keeps the engine's status, performance
-and freeze files in its own temp folder; the two empty variables are a second
-guard on a machine that serves.
-
-**Steps in flight.** With pipeline parallelism the engine has up to four steps
-out at once, so a reply frozen in one step can still have tokens on their way
-from the three before it. vLLM accepts them when they return, as after a
-preemption of its own, so no sampled token is dropped. The scheduler lets a
-frozen reply back in only once those steps have returned, because vLLM would
-otherwise rebuild the reply from a token list that lacks them. With a real
-interactive request that moment is long past. After one that is aborted at
-once, `research_frozen` stays above zero for a few steps while
-`interactive_active` is already `false`.
-
-**The token log under pipeline parallelism.** Each of the four workers runs its
-own logits processor, and each is told when a request is added, removed or
-comes back from a freeze (vLLM 0.24.0 runs `update_state` on every rank). Only
-the last worker samples. A token log is opened by its first token row and a
-freeze row is written with the token row that follows it, so the three workers
-that never sample never open the file. A frozen reply's log is the one the
-sampling worker wrote, with the freeze row before the first token after the
-freeze.
-
-What a freeze keeps:
-
-- **The sampler state.** The scheduler records each freeze of a request that
-  has a `qr_request_id` in `QR_FREEZE_DIR` (default `/tmp/qr_sampler_freeze`,
-  one small file per frozen request, deleted when the request finishes). When
-  vLLM removes the frozen request from the batch, the logits processor parks
-  its state (the HVH-Drift averages, the token log writer, the reply id) instead
-  of dropping it, and restores it when the request is added again. The
-  scheduler and the logits processor run in different processes on this box
-  (pipeline parallelism), which is why the record is a file. A request without
-  a `qr_request_id` is frozen all the same and behaves as after any preemption:
-  its state is rebuilt.
-- **Freshness.** Every client pins prefetch off, so the bytes of the token after
-  a freeze are measured when that token is sampled, never during the freeze.
-- **The card.** A parked reply sends no `end_of_reply`, so Qbert0G keeps it on
-  its card.
-
-How a freeze is recorded: on its return the reply's token log gets one row
-`{"event": "freeze", "token_index": k, "frozen_ms": n}` (frozen between tokens
-`k - 1` and `k`, for `n` ms), and `GET /health/entropy` reports
-`interactive_active` (`null` without the scheduler) and `research_frozen` (how
-many research requests are held back). A client whose research stream has gone
-quiet keeps waiting while `research_frozen` is above zero; a frozen reply is not
-a failed one. If research stays held for more than 30 seconds with no
-interactive request, the engine logs `scheduler.return_late`: steps issued
-before the freeze have not come back, which points at the engine, not at the
-client.
+The YieldingScheduler, which froze a research reply between two tokens while a
+person's request was generating, is archived under `archive/vllm-freeze/` with
+its registry of freezes and its tests. It is not installed and the engine
+cannot load it. A person's request goes first by the spare slots and vLLM's
+priority queue described above. `GET /health/entropy` still serves
+`interactive_active: null`, `research_frozen: 0` and `engine.freeze: false`,
+the values of an engine without the freeze, for clients that read them.
 
 ## `GET /health/entropy` — the passive health route
 
@@ -682,7 +583,7 @@ readiness and stores them with the run.
 
 And it says how the engine was started, in `engine`:
 `{"max_num_seqs": 16, "scheduling_policy": "priority", "freeze": false}`. These
-are the engine's slots, the order of its queue and whether it runs the freeze
+are the engine's slots, the order of its queue and `freeze`, always false (the freeze is archived)
 scheduler, as the sampler found them in the engine's config; vLLM publishes
 none of them itself. A client that keeps a fixed number of replies in flight
 can check with them that the engine leaves the four spare slots, orders its

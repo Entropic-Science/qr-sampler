@@ -9,11 +9,9 @@ as an unlogged one, so asking for the log cannot change what is sampled.
 
 ``qr_request_class`` is the same kind of argument: ``interactive`` (a person
 is waiting for the reply) or ``research`` (nobody is). Absent means
-``interactive``, so a client from before the class existed is never frozen.
-It decides only whether the engine's scheduler may freeze the reply between
-two tokens while an interactive request is generating
-(:mod:`qr_sampler.engines.vllm.scheduler`); it reaches the entropy server as
-the draw context's ``request_class`` and changes nothing that is sampled.
+``interactive``. It reaches the entropy server as the draw context's
+``request_class`` and changes nothing that is sampled. (It once decided
+whether the archived YieldingScheduler froze a reply: ``archive/vllm-freeze/``.)
 """
 
 from __future__ import annotations
@@ -61,8 +59,8 @@ def _as_bool(value: Any) -> bool:
 def request_id_of(extra_args: Mapping[str, Any] | None) -> str | None:
     """The request's valid ``qr_request_id``, or ``None`` (absent or invalid).
 
-    Never raises: for the scheduler and the freeze registry, which act on a
-    request already validated by :func:`parse_log_args` at the API server.
+    Never raises: for the engine's side, which acts on a request already
+    validated by :func:`parse_log_args` at the API server.
     """
     raw_id = (extra_args or {}).get(REQUEST_ID_KEY)
     if isinstance(raw_id, str) and _REQUEST_ID.fullmatch(raw_id) and ".." not in raw_id:

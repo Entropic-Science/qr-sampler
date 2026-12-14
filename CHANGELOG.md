@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed — the freeze of research replies, archived
+
+#### 2026-12-14
+
+- `engines/vllm/scheduler.py` (`YieldingScheduler`) and `engines/vllm/freeze.py`
+  (the registry of freezes) move to `archive/vllm-freeze/` with their three test
+  files; the adapter no longer parks or restores a reply's state, and the freeze
+  status file is gone (`QR_SAMPLER_FREEZE_FILE`, `QR_FREEZE_DIR`). The box never
+  ran it: a person goes first by the spare slots and vLLM's priority queue.
+  `GET /health/entropy` keeps `interactive_active: null`, `research_frozen: 0`
+  and `engine.freeze: false` for clients that read them. The vLLM helpers that
+  `test_vllm_slot_rule.py` needs are in `tests/test_engines/vllm_real_engine.py`.
+
 ### Tests — copies removed, four weak tests now assert
 
 #### 2026-12-13

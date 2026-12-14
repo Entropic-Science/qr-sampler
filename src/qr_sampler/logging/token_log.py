@@ -80,7 +80,7 @@ header there are two:
 
 * ``{"event": "freeze", "token_index": k, "frozen_ms": n}``: the reply was
   frozen between tokens ``k - 1`` and ``k`` while interactive traffic had the
-  engine, for ``n`` milliseconds (see :mod:`qr_sampler.engines.vllm.freeze`).
+  engine, for ``n`` milliseconds (written by the archived freeze, ``archive/vllm-freeze/``).
   Its sampler state was kept.
 * ``{"event": "resume", "token_index": k}``: the engine took the reply out of
   its batch after token ``k - 1`` and added it again (vLLM preempts a reply

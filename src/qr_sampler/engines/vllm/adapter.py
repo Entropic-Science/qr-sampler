@@ -50,7 +50,6 @@ from qr_sampler.core.pipeline import (
 )
 from qr_sampler.core.types import PrefetchContext
 from qr_sampler.engines.base import EngineAdapter
-from qr_sampler.engines.vllm.freeze import SCHEDULER_CLASS_NAMES, ParkedReplies
 from qr_sampler.engines.vllm.telemetry import _PerfAggregator
 from qr_sampler.entropy.base import DrawContext
 from qr_sampler.entropy.seeded import SeededPrngSource
@@ -131,28 +130,14 @@ def _process_default_config() -> QRSamplerConfig:
     return defaults
 
 
-def _freeze_enabled(vllm_config: Any) -> bool:
-    """Whether the engine runs the YieldingScheduler (``--scheduler-cls``).
-
-    Only then does the adapter consult the registry of freezes; without the
-    flag nothing about a removal or a re-add changes.
-    """
-    scheduler_config = getattr(vllm_config, "scheduler_config", None)
-    scheduler_cls = getattr(scheduler_config, "scheduler_cls", None)
-    if isinstance(scheduler_cls, str):
-        return scheduler_cls.rsplit(".", 1)[-1] in SCHEDULER_CLASS_NAMES
-    if isinstance(scheduler_cls, type):
-        return any(klass.__name__ in SCHEDULER_CLASS_NAMES for klass in scheduler_cls.__mro__)
-    return False
-
-
 def engine_settings(vllm_config: Any) -> dict[str, Any]:
     """What the engine was started with that decides how research and people share it.
 
     ``max_num_seqs`` is the number of replies the engine runs at once (its
     slots), ``scheduling_policy`` how it orders the requests that wait
-    (``priority`` or ``fcfs``), ``freeze`` whether it runs the
-    YieldingScheduler. A value the config does not hold is ``None``. A client
+    (``priority`` or ``fcfs``), ``freeze`` always ``False`` (the
+    YieldingScheduler is archived under ``archive/vllm-freeze/``; the key stays
+    for clients that read it). A value the config does not hold is ``None``. A client
     that keeps a fixed number of replies in flight reads these from
     ``GET /health/entropy`` to check that the engine leaves room for people.
     """
@@ -162,7 +147,7 @@ def engine_settings(vllm_config: Any) -> dict[str, Any]:
     return {
         "max_num_seqs": slots if isinstance(slots, int) and not isinstance(slots, bool) else None,
         "scheduling_policy": str(getattr(policy, "value", policy)) if policy else None,
-        "freeze": _freeze_enabled(vllm_config),
+        "freeze": False,
     }
 
 
@@ -255,8 +240,7 @@ class _RequestState:
             source, the card pin and the conditioning. Every fetch carries
             it, at the token's position (:meth:`DrawContext.at`).
         released: Whether the reply's ``end_of_reply`` was already sent.
-        request_id: The request's ``qr_request_id``, or ``None``. A frozen
-            request is parked under it (:mod:`~qr_sampler.engines.vllm.freeze`).
+        request_id: The request's ``qr_request_id``, or ``None``.
     """
 
     __slots__ = (
@@ -445,11 +429,6 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
         # --- Per-request state ---
         # Maps request index (batch position) to its state.
         self._request_states: dict[int, _RequestState | _BypassState] = {}
-        # States of research replies frozen by the YieldingScheduler, kept
-        # until vLLM adds the request again. None without the scheduler flag.
-        self._parked: ParkedReplies | None = (
-            ParkedReplies() if _freeze_enabled(vllm_config) else None
-        )
         # Every worker writes the same facts; the health route serves them.
         write_engine_info(engine_settings(vllm_config))
 
@@ -867,42 +846,6 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
             request_class=request_class,
         )
 
-    def _park_if_frozen(self, req_idx: int, state: Any) -> bool:
-        """Park a removed request's state when the removal was a freeze.
-
-        The state keeps everything a reply needs to continue as if nothing had
-        happened: the strategy instance (HVH-Drift's running averages), the
-        token log writer and the reply id. Its outstanding prefetch is
-        cancelled (the bytes of the next token are measured when it is
-        sampled) and its ``end_of_reply`` is not sent, so the reply keeps its
-        card.
-        """
-        if self._parked is None or not isinstance(state, _RequestState):
-            return False
-        if state.request_id is None:
-            return False
-        mark = self._parked.freeze_at_removal(state.request_id)
-        if mark is None:
-            return False
-        ticket = state.entropy_ticket
-        if ticket is not None:
-            with contextlib.suppress(Exception):
-                ticket.cancel()
-            state.entropy_ticket = None
-        self._parked.park(state.request_id, state, mark)
-        logger.info(
-            "request %d frozen at token %d: state parked",
-            req_idx,
-            mark.token_index,
-            extra={
-                "event": "entropy.request.frozen",
-                "req_idx": req_idx,
-                "token_index": mark.token_index,
-                "tokens_generated": state.tokens_generated,
-            },
-        )
-        return True
-
     def _record_resume(self, req_idx: int, state: _RequestState, output_tok_ids: Any) -> None:
         """At an add, note that the request comes back with tokens and a new state.
 
@@ -913,8 +856,8 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
         by then: a stateful temperature strategy starts again in the middle
         of the reply. The reply's tokens and its token log are kept. The row
         lets a reader of the log know which replies this happened to, and
-        where; like a freeze row it is written just before the next token
-        row, and only by the rank that samples.
+        where; it is written just before the next token row, and only by
+        the rank that samples.
         """
         tokens = len(output_tok_ids or [])
         if tokens == 0:
@@ -929,57 +872,6 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
             extra={"event": "entropy.request.resumed", "req_idx": req_idx, "token_index": tokens},
         )
 
-    def _record_freeze(self, req_idx: int, state: _RequestState, output_tok_ids: Any) -> None:
-        """At a re-add, note the freeze the request has come back from, if any.
-
-        The row is handed to the request's token log, which writes it just
-        before the next token row. Only the rank that samples ever writes
-        one, so the other ranks, which are told of the re-add as well, leave
-        the file alone.
-        """
-        if self._parked is None or state.request_id is None:
-            return
-        mark = self._parked.freeze_to_record(state.request_id)
-        if mark is None:
-            return
-        row = {
-            "event": "freeze",
-            "token_index": len(output_tok_ids or []),
-            "frozen_ms": mark.frozen_ms(),
-        }
-        if state.token_log is not None:
-            state.token_log.write_event(row)
-        logger.info(
-            "request %d continues after a freeze of %d ms",
-            req_idx,
-            row["frozen_ms"],
-            # The row's own "event" must not replace the name of this log line.
-            extra={**row, "event": "entropy.request.thawed", "req_idx": req_idx},
-        )
-
-    def _restore_parked(
-        self, req_idx: int, req_config: QRSamplerConfig, request_id: str | None, output_tok_ids: Any
-    ) -> _RequestState | None:
-        """The parked state of a frozen request being added again, or ``None``.
-
-        A parked state under the same id but with another configuration is
-        not this request's: it is dropped and the request starts afresh.
-        """
-        if self._parked is None or request_id is None:
-            return None
-        parked = self._parked.take(request_id)
-        if parked is None:
-            return None
-        if not isinstance(parked, _RequestState) or parked.config != req_config:
-            self._drop_state_ticket(parked)
-            return None
-        parked.output_tok_ids = output_tok_ids if isinstance(output_tok_ids, list) else None
-        if parked.entropy_override is not None:
-            parked.entropy_override.set_step(len(output_tok_ids or []))
-        self._request_states[req_idx] = parked
-        self._record_freeze(req_idx, parked, output_tok_ids)
-        return parked
-
     def _prefetch_first_token(self, state: _RequestState, output_tok_ids: Any) -> None:
         """Fire the entropy request of the first token sampled after an add.
 
@@ -989,8 +881,7 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
         ``prefetch()`` never raises and returns None for non-async sources
         (e.g. the system/PRNG comparison lane), which keeps that path
         untouched. Every client of the shared engine pins prefetch off, so
-        this normally does nothing; a state restored after a freeze fires it
-        only now, after the freeze, and under a nonce of its own.
+        this normally does nothing.
 
         Skipped entirely in server-DRAW mode: the draw path fetches a
         uniform via ``get_draw`` and never redeems these BYTE tickets, so a
@@ -1029,11 +920,6 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
         # leave a row stateless, silently sampling via the process-default
         # pipeline — whenever one update combined an add with a move
         # touching the same index.
-        if self._parked is not None and len(self._parked):
-            # Replies aborted while frozen: their log is complete.
-            for abandoned in self._parked.abandoned():
-                self._drop_state_ticket(abandoned)
-
         if batch_update is None:
             return
 
@@ -1043,8 +929,6 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
             if req_idx is not None:
                 state = self._request_states.pop(req_idx, None)
                 if state is not None:
-                    if self._park_if_frozen(req_idx, state):
-                        continue
                     self._drop_state_ticket(state)
                     # Emit a request-boundary event so an operator can spot
                     # the K-5 failure mode (Modal-reported success with zero
@@ -1122,18 +1006,7 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
                 )
                 continue
 
-            # A research reply coming back from a freeze continues with the
-            # state it was parked with (strategy, token log, reply id).
             request_id = request_id_of(extra_args)
-            restored = self._restore_parked(req_idx, req_config, request_id, output_tok_ids)
-            if restored is not None:
-                self._prefetch_first_token(restored, output_tok_ids)
-                logger.info(
-                    "request %d restored after a freeze",
-                    req_idx,
-                    extra={"event": "entropy.request.restored", "req_idx": req_idx},
-                )
-                continue
 
             # Deterministic lane: a seeded request rides the DEFAULT
             # pipeline with a per-request source override — seeded_prng is
@@ -1214,12 +1087,9 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
                 req_idx, extra_args, req_config.entropy_source_type
             )
             self._request_states[req_idx] = state
-            # A request added with tokens and no parked state was taken out
-            # of the batch and has come back: its state was just rebuilt.
+            # A request added with tokens was taken out of the batch and has
+            # come back: its state was just rebuilt.
             self._record_resume(req_idx, state, output_tok_ids)
-            # A frozen request whose state could not be parked (it left the
-            # batch before the freeze) is rebuilt, but its freeze is written.
-            self._record_freeze(req_idx, state, output_tok_ids)
             self._prefetch_first_token(state, output_tok_ids)
 
             # Emit a single per-request routing event so an operator can
@@ -1706,9 +1576,6 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
             token_log = getattr(live, "token_log", None)
             if token_log is not None:
                 token_log.close()
-        if self._parked is not None:
-            for parked in self._parked.drain():
-                self._drop_state_ticket(parked)
         seen: set[int] = set()
         for pipeline in self._pipelines.values():
             if id(pipeline) in seen:

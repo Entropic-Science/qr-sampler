@@ -30,7 +30,7 @@ import pytest
 
 pytest.importorskip("vllm.v1.core.sched.scheduler")
 
-from tests.test_engines.test_vllm_scheduler_real import (
+from tests.test_engines.vllm_real_engine import (
     _assert_whole,
     _build,
     _config,

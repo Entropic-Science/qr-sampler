@@ -10,11 +10,9 @@ valid across the package's internal layout:
   forcing).
 - :mod:`~qr_sampler.engines.vllm.telemetry` — rolling per-stage
   sampling-cost aggregation.
-- :mod:`~qr_sampler.engines.vllm.scheduler` — ``YieldingScheduler``
-  (``--scheduler-cls``): research replies frozen between tokens while an
-  interactive request is generating. Not imported here.
-- :mod:`~qr_sampler.engines.vllm.freeze` — the registry of freezes the
-  scheduler writes and the adapter reads.
+
+The YieldingScheduler and its registry of freezes are archived under
+``archive/vllm-freeze/`` (not installed).
 """
 
 from qr_sampler.engines.vllm.adapter import VLLMAdapter

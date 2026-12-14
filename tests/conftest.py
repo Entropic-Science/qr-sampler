@@ -18,9 +18,7 @@ if TYPE_CHECKING:
 ENGINE_STATE_ENV: dict[str, str] = {
     "QR_ENTROPY_STATUS_FILE": "qr_entropy_status.json",
     "QR_SAMPLER_PERF_FILE": "qr_sampler_perf_status.json",
-    "QR_SAMPLER_FREEZE_FILE": "qr_sampler_freeze_status.json",
     "QR_SAMPLER_ENGINE_FILE": "qr_sampler_engine_info.json",
-    "QR_FREEZE_DIR": "qr_sampler_freeze",
 }
 
 

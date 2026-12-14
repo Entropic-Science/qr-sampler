@@ -702,7 +702,6 @@ class TestAdapter:
         the re-add emptied it and the next row then stopped the log for good.
         """
         monkeypatch.setenv(LOG_DIR_ENV, str(tmp_path))
-        monkeypatch.setenv("QR_FREEZE_DIR", "")  # no freeze: a plain preemption
         adapter = _make_adapter()
         params = MockSamplingParams(
             extra_args={

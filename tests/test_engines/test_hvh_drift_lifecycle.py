@@ -303,75 +303,8 @@ def test_state_evicted_on_remove() -> None:
         adapter.close()
 
 
-# ---------------------------------------------------------------------------
-# A freeze between two tokens (spec 7.4)
-# ---------------------------------------------------------------------------
-
-
-def _drive(adapter: VLLMAdapter, logits: list[np.ndarray]) -> list[float]:
-    """Sample one row per logits vector; return the strategy's H_ema after each."""
-    emas = []
-    for row in logits:
-        adapter.apply(row.copy()[None, :])
-        strategy = adapter._request_states[0].strategy
-        assert isinstance(strategy, HVHDriftStrategy)
-        emas.append(float(strategy.H_ema))
-    return emas
-
-
-def _freeze_trajectory(tmp_path: Any, *, freeze_after: int | None) -> list[float]:
-    from qr_sampler.engines.vllm.freeze import FreezeWriter, ParkedReplies
-
-    registry = tmp_path / f"freeze-{freeze_after}"
-    adapter = _make_adapter()
-    adapter._parked = ParkedReplies(registry)
-    writer = FreezeWriter(registry)
-    extra = {
-        "qr_temperature_strategy": "hvh_drift",
-        "qr_request_id": "creative/0",
-        "qr_request_class": "research",
-    }
-    rng = np.random.default_rng(3)
-    logits = [rng.normal(size=16).astype(np.float32) for _ in range(8)]
-
-    def add() -> None:
-        adapter.update_state(
-            _MockBatchUpdate(
-                added=[
-                    _MockAddedRequest(  # type: ignore[call-arg]
-                        req_index=0, sampling_params=_MockSamplingParams(extra_args=extra)
-                    )
-                ]
-            )
-        )
-
-    try:
-        add()
-        split = len(logits) if freeze_after is None else freeze_after
-        emas = _drive(adapter, logits[:split])
-        if freeze_after is not None:
-            writer.frozen("creative/0", split)
-            adapter.update_state(_MockBatchUpdate(removed=[0]))
-            assert 0 not in adapter._request_states
-            writer.thawed("creative/0")
-            add()
-            emas += _drive(adapter, logits[split:])
-        return emas
-    finally:
-        adapter.close()
-
-
-def test_freeze_keeps_the_hvh_trajectory(tmp_path: Any) -> None:
-    """A reply frozen between two tokens continues its temperature trajectory
-    exactly as if it had not been frozen; without the parked state it would
-    restart from the strategy's initial averages."""
-    uninterrupted = _freeze_trajectory(tmp_path, freeze_after=None)
-    frozen = _freeze_trajectory(tmp_path, freeze_after=4)
-    assert frozen == uninterrupted
-
-
-def test_without_a_freeze_record_a_re_add_restarts_the_trajectory(tmp_path: Any) -> None:
-    """The contrast: an ordinary preemption (no record) rebuilds the state."""
+def test_a_re_add_restarts_the_trajectory() -> None:
+    """A preempted reply that vLLM adds again gets a new strategy state."""
     adapter = _make_adapter()
     try:
         _add_hvh_request(adapter, req_index=0)
