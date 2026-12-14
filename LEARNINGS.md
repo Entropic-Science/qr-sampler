@@ -60,8 +60,9 @@ remain in `entropy/qgrpc/breaker.py`:
 - the half-open attempt resets the gRPC channel first (the dominant
   open cause was a stale channel — testing recovery on the suspect
   channel wasted whole cycles);
-- `QR_CB_MIN_TIMEOUT_MS` defaults to 5 ms, a **localhost assumption** —
-  floor it at ~300 ms for tunnelled/remote backends.
+- `QR_CB_MIN_TIMEOUT_MS` defaults to 50 ms (5 ms until 2026-12, which cut
+  ordinary 81,920-byte draws off on a local server) — floor it at ~300 ms
+  for tunnelled/remote backends.
 
 ### Circuit-breaker recovery backs off exponentially (iter-57)
 

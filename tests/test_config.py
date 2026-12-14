@@ -44,6 +44,7 @@ class TestDefaults:
         assert default_config.grpc_api_key_header == "api-key"
         assert default_config.fallback_mode == "system"
         assert default_config.entropy_source_type == "system"
+        assert default_config.cb_min_timeout_ms == 50.0
 
     def test_amplification_defaults(self, default_config: QRSamplerConfig) -> None:
         assert default_config.signal_amplifier_type == "zscore_mean"

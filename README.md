@@ -282,7 +282,7 @@ By default (`QR_ENTROPY_PREFETCH=1`), the gRPC request for token *N+1* fires the
 The gRPC client includes an adaptive circuit breaker:
 
 - Tracks rolling P99 latency over the last 100 requests; timed-out fetches also feed the window, so the ceiling re-learns upward when the backend genuinely slows
-- Sets timeout to `max(5ms, P99 * 1.5)` (configurable via `QR_CB_*` env vars; raise `QR_CB_MIN_TIMEOUT_MS` for tunnelled/remote backends)
+- Sets timeout to `max(50ms, P99 * 1.5)` (configurable via `QR_CB_*` env vars; raise `QR_CB_MIN_TIMEOUT_MS` for tunnelled/remote backends)
 - Opens after 3 consecutive failures; the half-open recovery wait starts at `QR_CB_RECOVERY_WINDOW_S` (10 s) and **backs off exponentially** (doubling per open without an intervening success) up to `QR_CB_RECOVERY_WINDOW_MAX_S` (60 s), so a sustained outage settles at ~1 probe/min instead of a connect storm
 - The half-open attempt resets the channel first, so a stale connection can't waste the recovery cycle
 - Falls back to `QR_FALLBACK_MODE` while the circuit is open
@@ -620,7 +620,7 @@ All configuration is done via environment variables with the `QR_` prefix (a `.e
 | `QR_QRNG_MAX_REQUESTS_PER_MINUTE` | `500` | Provider quota: request rate ceiling |
 | `QR_QRNG_MAX_BYTES_PER_DAY` | `524288000` | Provider quota: daily byte budget (500 MiB) |
 | `QR_CB_WINDOW_SIZE` | `100` | Rolling latency window size for P99 computation |
-| `QR_CB_MIN_TIMEOUT_MS` | `5.0` | Minimum adaptive timeout in milliseconds |
+| `QR_CB_MIN_TIMEOUT_MS` | `50.0` | Minimum adaptive timeout in milliseconds |
 | `QR_CB_TIMEOUT_MULTIPLIER` | `1.5` | Multiplier applied to P99 latency for adaptive timeout |
 | `QR_CB_RECOVERY_WINDOW_S` | `10.0` | BASE seconds before half-open retry after circuit opens |
 | `QR_CB_RECOVERY_WINDOW_MAX_S` | `60.0` | Exponential-backoff cap for the recovery window |
