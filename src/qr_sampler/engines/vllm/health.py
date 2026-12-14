@@ -50,20 +50,15 @@ Payload contract (shape consumed by the OWUI-side readers):
   server older than the field. With the two keys above this is what a client
   records to say which sampler and which entropy server it ran against.
 * ``engine`` — ``{"max_num_seqs": int, "scheduling_policy": str, "freeze":
-  bool}``: how many replies the engine runs at once, how it orders the
-  requests that wait, and whether it runs the YieldingScheduler, as the
+  false}``: how many replies the engine runs at once and how it orders the
+  requests that wait (``freeze`` is always false: the freeze is archived), as the
   sampler found them in the engine's config when it was built. ``None``
   before a sampler has written them. A client that keeps a fixed number of
   replies in flight checks against it that the engine leaves slots for
   people.
-* ``interactive_active`` — ``True`` while an interactive request is running
-  or waiting and research yields to it, ``False`` when none is, ``None`` when
-  the engine does not run the YieldingScheduler (no ``--scheduler-cls``) or
-  its state is older than :data:`FREEZE_STALE_AFTER_S`.
-* ``research_frozen`` — how many research requests the scheduler holds back
-  (frozen between two tokens, or not yet started); ``0`` whenever
-  ``interactive_active`` is not ``True``. A client whose research stream has
-  gone quiet keeps waiting while this is above zero.
+* ``interactive_active`` / ``research_frozen`` — always ``None`` and ``0``:
+  the freeze of research replies is archived (``archive/vllm-freeze/``) and
+  the two fields are kept for clients that read them.
 """
 
 from __future__ import annotations
@@ -75,7 +70,6 @@ from qr_sampler.logging.token_log import TOKEN_LOG_VERSION
 from qr_sampler.telemetry.status_file import (
     read_engine_info,
     read_entropy_status,
-    read_freeze_status,
     read_perf_status,
 )
 from qr_sampler.version import __version__
@@ -89,24 +83,10 @@ HEALTH_PATH = "/health/entropy"
 #: but worth surfacing to a human reading the summary.
 STALE_AFTER_S: float = 900.0
 
-#: Age beyond which the scheduler's freeze state is not believed. While a
-#: freeze is on, the scheduler rewrites it at least every 5 s
-#: (``scheduler.HEARTBEAT_S``); an older one is from an engine that has gone.
-FREEZE_STALE_AFTER_S: float = 30.0
-
-
-def freeze_fields(now: float) -> dict[str, Any]:
-    """``interactive_active`` and ``research_frozen`` from the freeze status."""
-    status = read_freeze_status()
-    updated_at = status.get("updated_at") if isinstance(status, dict) else None
-    if not isinstance(status, dict) or not isinstance(updated_at, (int, float)):
-        return {"interactive_active": None, "research_frozen": 0}
-    if now - float(updated_at) > FREEZE_STALE_AFTER_S:
-        return {"interactive_active": None, "research_frozen": 0}
-    active = status.get("interactive_active") is True
-    frozen = status.get("research_frozen")
-    count = frozen if isinstance(frozen, int) and not isinstance(frozen, bool) else 0
-    return {"interactive_active": active, "research_frozen": max(0, count) if active else 0}
+#: The freeze of research replies is archived (``archive/vllm-freeze/``). The
+#: two fields stay in the payload, at the values of an engine without it, for
+#: clients that read them.
+FREEZE_FIELDS: dict[str, Any] = {"interactive_active": None, "research_frozen": 0}
 
 
 def engine_fields() -> dict[str, Any]:
@@ -169,7 +149,7 @@ def build_entropy_health_payload(now: float | None = None) -> dict[str, Any]:
 
     status = read_entropy_status()
     perf = read_perf_status()
-    freeze = {**freeze_fields(now), **component_fields(status), **engine_fields()}
+    freeze = {**FREEZE_FIELDS, **component_fields(status), **engine_fields()}
 
     if not isinstance(status, dict):
         return {

@@ -169,15 +169,19 @@ VLLMAdapter initialized: vocab_size=..., default_entropy_source=..., preinit_sou
 | Part | vLLM | Checked by |
 |------|------|------------|
 | The sampler (`VLLMAdapter`, a V1 logits processor) | 0.24.0, the release it runs on in production | `tests/test_engines/test_vllm_lp_abi.py` |
-| The freeze of research replies (`YieldingScheduler`, off unless `--scheduler-cls` names it) | 0.24.x only | `tests/test_engines/test_vllm_scheduler.py`, `tests/test_engines/test_vllm_scheduler_real.py` |
+| A person's request first by the engine's own priority queue (stock vLLM, no scheduler class) | 0.24.0 | `tests/test_engines/test_vllm_slot_rule.py` |
 
-The scheduler extends vLLM's own scheduler class, which is not a public
-interface and changes between releases. It refuses to start on a vLLM that
-lacks an internal it uses and logs a warning on any release line other than
-0.24. These tests run against the installed vLLM and skip where there is none
-(CI installs none), so run them in the engine's environment before the first
-start and after every vLLM upgrade:
-[deployments/qr-server/README.md](deployments/qr-server/README.md#interactive-first-the-freeze-of-research-replies).
+These tests run against the installed vLLM and skip where there is none (CI
+installs none), so run them in the engine's environment before the first start
+and after every vLLM upgrade:
+
+```bash
+python -m pytest tests/test_engines/test_vllm_lp_abi.py tests/test_engines/test_vllm_slot_rule.py -q
+```
+
+The freeze of research replies (`YieldingScheduler`) is archived under
+`archive/vllm-freeze/`, with its tests; see
+[deployments/qr-server/README.md](deployments/qr-server/README.md#interactive-first-the-freeze-of-research-replies-archived).
 
 ### Apple Silicon (macOS)
 
@@ -689,9 +693,9 @@ A line with an `event` field is not a token and has no `token_id`; a reader of
 token lines skips every such line. Besides the header there are two, each
 written just before the line of token `k`:
 
-- `{"event": "freeze", "token_index": k, "frozen_ms": n}`: the engine's
-  YieldingScheduler froze the reply before token `k`, for `n` milliseconds. The
-  reply kept its sampler state.
+- `{"event": "freeze", "token_index": k, "frozen_ms": n}`: the archived
+  YieldingScheduler froze the reply before token `k`, for `n` milliseconds. No
+  engine writes it now; logs written while the freeze was on still hold it.
 - `{"event": "resume", "token_index": k}`: the engine took the reply out of its
   running batch after token `k - 1` and added it again. vLLM does this when it
   preempts a reply because the KV cache is full. The tokens and the lines are
@@ -728,7 +732,7 @@ Environment-only settings (read outside the config model):
 | Environment variable | Default | Description |
 |---|---|---|
 | `QR_ENTROPY_STATUS_FILE` | `<tempdir>/qr_entropy_status.json` | Cross-process entropy-status file (`telemetry/status_file.py`); empty string disables |
-| `QR_SAMPLER_ENGINE_FILE` | `<tempdir>/qr_sampler_engine_info.json` | Where the sampler writes how the engine was started (slots, queue policy, freeze) for `GET /health/entropy`; empty string disables |
+| `QR_SAMPLER_ENGINE_FILE` | `<tempdir>/qr_sampler_engine_info.json` | Where the sampler writes how the engine was started (slots, queue policy) for `GET /health/entropy`; empty string disables |
 | `QR_PREINIT_ENTROPY_SOURCES` | `quantum_grpc,system` | Sources the vLLM adapter pre-initialises pipelines for |
 | `QR_TOKEN_LOG_DIR` | unset | Directory for per-request token logs (`logging/token_log.py`). Unset means no request can write one. |
 
@@ -771,7 +775,7 @@ Environment-only settings (read outside the config model):
 | `QR_LOG_LEVEL` | `qr_log_level` | `summary` | Logging: `none`, `summary`, `full` |
 | `QR_DIAGNOSTIC_MODE` | `qr_diagnostic_mode` | `false` | Store all token records in memory |
 | — | `qr_token_log`, `qr_request_id` | off | Write this request's per-token log to `<QR_TOKEN_LOG_DIR>/<request id>.jsonl` (see [Per-request token log](#per-request-token-log)). Log controls only: they are not configuration and do not change the config hash or what is sampled. `qr_request_id` is also the reply's identity: every draw sends it to the entropy server (which keeps one card per reply), and the end of the request releases it. A request without one gets a random id when it is added. |
-| — | `qr_request_class` | `interactive` | `interactive` or `research`. With the engine's YieldingScheduler on (`--scheduler-cls qr_sampler.engines.vllm.scheduler.YieldingScheduler`, see [deployments/qr-server/README.md](deployments/qr-server/README.md#interactive-first-the-freeze-of-research-replies)) a research reply is frozen between two tokens while an interactive request is generating. A log argument like `qr_request_id`: not configuration, no config hash change, nothing sampled changes; it reaches the entropy server as the draw's `request_class` (empty when the request sends none). |
+| — | `qr_request_class` | `interactive` | `interactive` or `research`. A log argument like `qr_request_id`: not configuration, no config hash change, nothing sampled changes; it reaches the entropy server as the draw's `request_class` (empty when the request sends none). |
 
 ---
 

@@ -50,14 +50,8 @@ _DEFAULT_BASENAME = "qr_entropy_status.json"
 _PERF_FILE_ENV_VAR = "QR_SAMPLER_PERF_FILE"
 _PERF_DEFAULT_BASENAME = "qr_sampler_perf_status.json"
 
-# Third channel: the freeze of research replies, written by the
-# YieldingScheduler (EngineCore) and surfaced as ``interactive_active`` /
-# ``research_frozen`` by /health/entropy (APIServer).
-_FREEZE_FILE_ENV_VAR = "QR_SAMPLER_FREEZE_FILE"
-_FREEZE_DEFAULT_BASENAME = "qr_sampler_freeze_status.json"
-
-# Fourth channel: what the engine was started with that decides how research
-# and people share it (its slots, its queue policy, whether it freezes),
+# Third channel: what the engine was started with that decides how research
+# and people share it (its slots and its queue policy),
 # written once by the VLLMAdapter when it is built (model workers) and
 # surfaced as ``engine`` by /health/entropy (APIServer). vLLM publishes none
 # of the three anywhere a client can read.
@@ -86,11 +80,6 @@ def status_file_path() -> str | None:
 def perf_file_path() -> str | None:
     """Resolve the perf-status path (``QR_SAMPLER_PERF_FILE``), or ``None``."""
     return _resolve_path(_PERF_FILE_ENV_VAR, _PERF_DEFAULT_BASENAME)
-
-
-def freeze_file_path() -> str | None:
-    """Resolve the freeze-status path (``QR_SAMPLER_FREEZE_FILE``), or ``None``."""
-    return _resolve_path(_FREEZE_FILE_ENV_VAR, _FREEZE_DEFAULT_BASENAME)
 
 
 def _write_json(path: str | None, payload: dict[str, Any]) -> bool:
@@ -210,16 +199,3 @@ def write_engine_info(payload: dict[str, Any]) -> bool:
 def read_engine_info() -> dict[str, Any] | None:
     """Read what the engine was started with, or ``None`` (miss/disabled)."""
     return _read_json(engine_file_path())
-
-
-def write_freeze_status(*, interactive_active: bool, research_frozen: int) -> bool:
-    """Atomically persist the scheduler's freeze state. Never raises."""
-    return _write_json(
-        freeze_file_path(),
-        {"interactive_active": bool(interactive_active), "research_frozen": int(research_frozen)},
-    )
-
-
-def read_freeze_status() -> dict[str, Any] | None:
-    """Read the last freeze state, or ``None`` (no scheduler, miss, disabled)."""
-    return _read_json(freeze_file_path())

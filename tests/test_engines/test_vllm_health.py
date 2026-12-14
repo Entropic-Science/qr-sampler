@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from typing import Any
 
 import pytest
@@ -53,7 +52,6 @@ def status_path(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     # Point the perf channel at the same tmpdir so a developer-machine
     # leftover perf file can never leak into assertions.
     monkeypatch.setenv("QR_SAMPLER_PERF_FILE", str(tmp_path / "perf.json"))
-    monkeypatch.setenv("QR_SAMPLER_FREEZE_FILE", str(tmp_path / "freeze.json"))
     return path
 
 
@@ -273,53 +271,11 @@ class TestComponentFields:
 
 
 class TestFreezeFields:
-    """``interactive_active`` and ``research_frozen`` (spec 7.5)."""
+    """The archived freeze's two fields keep the values of an engine without it."""
 
-    def test_without_the_scheduler(self, status_path: Any) -> None:
+    def test_constant(self, status_path: Any) -> None:
         payload = build_entropy_health_payload(now=1000.0)
-        assert payload["interactive_active"] is None
-        assert payload["research_frozen"] == 0
-
-    def test_present_with_or_without_entropy_status(self, status_path: Any) -> None:
-        from qr_sampler.telemetry.status_file import write_freeze_status
-
-        write_freeze_status(interactive_active=True, research_frozen=3)
-        now = time.time()
-        payload = build_entropy_health_payload(now=now)
-        assert payload["tcp_ok"] is False
-        assert payload["interactive_active"] is True
-        assert payload["research_frozen"] == 3
-
-        _write_status(status_path, {"updated_at": now, "currently_degraded": False})
-        payload = build_entropy_health_payload(now=now)
-        assert payload["tcp_ok"] is True
-        assert (payload["interactive_active"], payload["research_frozen"]) == (True, 3)
-
-    def test_idle(self, status_path: Any) -> None:
-        from qr_sampler.telemetry.status_file import write_freeze_status
-
-        write_freeze_status(interactive_active=False, research_frozen=0)
-        payload = build_entropy_health_payload(now=time.time())
-        assert (payload["interactive_active"], payload["research_frozen"]) == (False, 0)
-
-    def test_stale_state_is_not_believed(self, status_path: Any) -> None:
-        from qr_sampler.engines.vllm.health import FREEZE_STALE_AFTER_S
-        from qr_sampler.telemetry.status_file import write_freeze_status
-
-        write_freeze_status(interactive_active=True, research_frozen=2)
-        payload = build_entropy_health_payload(now=time.time() + FREEZE_STALE_AFTER_S + 1)
         assert (payload["interactive_active"], payload["research_frozen"]) == (None, 0)
-
-    def test_scheduler_publishes_what_health_reads(self, status_path: Any, tmp_path: Any) -> None:
-        from tests.test_engines.test_vllm_scheduler import _interactive, _research, _scheduler
-
-        sched = _scheduler(tmp_path / "freeze")
-        sched.waiting.append(_research("a"))
-        sched.schedule()
-        sched.waiting.append(_interactive("i"))
-        sched.schedule()
-        payload = build_entropy_health_payload(now=time.time())
-        assert (payload["interactive_active"], payload["research_frozen"]) == (True, 1)
 
 
 class TestEngineBlock:
