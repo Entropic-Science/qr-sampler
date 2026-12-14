@@ -287,11 +287,12 @@ class TestRows:
             assert "entropy_source_used" not in sober_row(index, _record())
 
     def test_the_header_names_the_layout_the_sampler_and_the_source(self) -> None:
-        assert header_row("qbert_prng_uniform") == {
+        assert header_row("qbert_prng_uniform", "run_x:qrng/c/p1/1") == {
             "event": HEADER_EVENT,
             "log_version": TOKEN_LOG_VERSION,
             "sampler_version": __version__,
             "entropy_source": "qbert_prng_uniform",
+            "request_id": "run_x:qrng/c/p1/1",
         }
         assert TOKEN_LOG_VERSION == 2 and __version__
 
@@ -643,9 +644,9 @@ class TestAdapter:
             # float32 probabilities: the running sum is exact to about 1e-7
             assert row["cdf_hi"] - row["cdf_lo"] == pytest.approx(row["token_prob"], abs=1e-6)
         first, rest = rows[0], rows[1:]
-        # The header names the source the request was routed to.
+        # The header names the source the request was routed to and the request.
         header = _lines(log_path(tmp_path, REQUEST_ID))[0]
-        assert header == header_row("seeded_prng")
+        assert header == header_row("seeded_prng", REQUEST_ID)
         assert sum(p for _, p in first["top_entries"]) >= CANDIDATE_MASS
         assert first["token_id"] in {token for token, _ in first["top_entries"]}
         assert all("top_entries" not in row for row in rest)

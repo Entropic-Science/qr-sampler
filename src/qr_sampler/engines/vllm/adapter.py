@@ -829,7 +829,9 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
                 extra={"event": "token_log.unavailable", "req_idx": req_idx},
             )
             return None
-        return TokenLogWriter(log_path(directory, request_id), entropy_source=entropy_source)
+        return TokenLogWriter(
+            log_path(directory, request_id), entropy_source=entropy_source, request_id=request_id
+        )
 
     @staticmethod
     def _reply_context(
