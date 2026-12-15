@@ -20,7 +20,7 @@ flowchart TD
     subgraph box["qr-server box (all loopback / UDS — nothing off-box except each app's frontend edge)"]
         subgraph shared["SHARED SERVERS (own the hardware)"]
             QB["qbert0g.service<br/>ONE entropy daemon<br/>EntropyService + PurityService + QuantumRNG<br/>/run/qbert0g/qbert0g.sock"]
-            VLLM["qr-sampler-vllm.service<br/>ONE vLLM + qr-sampler plugin<br/>OpenAI API @ 127.0.0.1:8000<br/>--max-num-seqs 1 (serialized generation)"]
+            VLLM["qr-sampler-vllm.service<br/>ONE vLLM + qr-sampler plugin<br/>OpenAI API @ 127.0.0.1:8000<br/>--max-num-seqs $SHARED_MAX_NUM_SEQS (16 on qr-server)<br/>--scheduling-policy priority"]
             D0["dragonfly-0<br/>(DRAW card)"]
             D1["dragonfly-1<br/>(COHERENCE reference only)"]
             QB --- D0
@@ -175,15 +175,16 @@ device.)
 `dragonfly-1` never serves a byte: it appears only in `coherence.pair` and is read
 solely by the background coherence monitor.
 
-## Running-batch size — `--max-num-seqs` (`$SHARED_MAX_NUM_SEQS`, default 4)
+## Running-batch size — `--max-num-seqs` (`$SHARED_MAX_NUM_SEQS`, 16 on qr-server)
 
 `qr-sampler-vllm.service` sizes vLLM's running batch from `$SHARED_MAX_NUM_SEQS`
-(profile `.env`, **default 4** for quantum serving). Concurrency here is bounded
-by the *entropy*, not the GPUs: every generated token draws once from a
-quantum card of the `dragonfly` pool (`dragonfly-0`, `dragonfly-1`; one card per
-reply), so a handful of concurrent sequences is the sweet spot — they overlap
-prefill/compute while their per-token device reads serialize on their card's
-lock.
+(profile `.env`; the example's 4 is for an engine that serves people only).
+On qr-server it is **16**: the twelve replies the evals harness keeps in flight
+during a study, plus four spare slots for people. Every generated token draws
+once from a quantum card of the `dragonfly` pool (`dragonfly-0`, `dragonfly-1`).
+A reply keeps the card it started on to its last token; a new reply gets the
+card with the fewest active replies, so several replies share a card and their
+per-token reads take turns on its lock.
 
 - **Correctness at >1:** the per-draw freshness flush is preserved and
   independent draws never corrupt across sequences (on top of the device-level
@@ -195,12 +196,10 @@ lock.
 - **Fairness:** qthought's always-on loop awaits each of its own turns before
   issuing the next, so an owui or external request waits at most a few in-flight
   sequences before it runs. Neither side locks the other out.
-- **PRNG "bypass" mode:** raise `SHARED_MAX_NUM_SEQS` to a large value (e.g. 16)
-  **only** when running this engine on a system/PRNG entropy source (no quantum
-  draws) — e.g. for PRNG LLM research alongside the quantum services. With no
-  draw card to contend for, a big running batch is pure throughput. Do **not**
-  run 16 against the quantum draw card: the extra sequences just queue on the
-  card lock and add latency.
+- **More replies than cards:** extra replies do not wait for a card of their
+  own. They share the pool's cards, and each token's read waits its turn on
+  the card's lock; the throughput the evals harness measured at 12 study
+  streams is the basis of the setting on qr-server.
 - **While a study runs** the value is the study's own: the number of replies
   the evals harness keeps in flight, plus four spare slots for people, at the
   draw size that was measured for that load. "Interactive first: spare slots,
@@ -404,8 +403,9 @@ the study keys → the matching `grpc_api_key` values inside
 (`qbert_prng_uniform` / `qbert_prng_markov` / `qbert_prng_resample`
 instances).
 
-**No key binds draws to `dragonfly-1`.** That card is the coherence reference
-only.
+**No key binds draws to one card.** Both cards serve draws through the
+`dragonfly` pool, which gives each reply a card; `dragonfly-1` is also the
+coherence reference.
 
 ### `prng_markov` prerequisite — fit the model first (operator step)
 
