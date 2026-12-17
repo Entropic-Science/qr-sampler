@@ -1026,6 +1026,28 @@ See `AGENTS.md` for the architecture invariants and extension recipes, and `CONT
 
 ---
 
+## Learnings
+
+What running qr-sampler under the qr-llm-evals research harness taught us (December 2026):
+
+- **Install with `pip install` at every deploy**, also for an editable install. The version string comes from
+  setuptools-scm and is fixed at install time; a stale one is what a consumer records.
+- **The test suite writes the engine's status files at their default paths.** On a machine that runs the
+  engine, set `QR_ENTROPY_STATUS_FILE=` and `QR_SAMPLER_PERF_FILE=` to empty for a test run, or it overwrites
+  the live files. The whole suite against vLLM 0.24.0 takes about 10 seconds (1,811 tests, 13 December 2026).
+- **The engine reports its settings** (`--max-num-seqs`, the scheduling policy) as `engine` on
+  `GET /health/entropy`, because vLLM publishes neither. The harness's readiness check reads it.
+- **People first is vLLM's priority queue, not a freeze.** The freeze scheduler is archived and off; research
+  requests are sent with a higher priority value than interactive ones, so people go first.
+- **A token log restarts when a request id is reused** (a row for position 0 truncates the file). A client that
+  sends a reply again must give it a new request id.
+- **"Not a fallback" is not "from a card".** A lane bound to a pseudo-random source writes
+  `entropy_is_fallback: false`; a consumer must also check which source served the draw.
+- **Timestamps are wall-clock** (`time.time_ns()`); a monotonic counter restarts with the machine.
+- **CI runs only for pull requests into `main`.** A stacked pull request gets no checks.
+
+---
+
 ## License
 
 Apache 2.0 — see [LICENSE](LICENSE) for details.
