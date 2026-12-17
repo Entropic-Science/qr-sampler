@@ -1400,10 +1400,10 @@ class VLLMAdapter(EngineAdapter, _VLLMLogitsProcessorBase):
         staging = self._pinned_slice(tuple(tensor.shape), tensor.dtype)
         if staging is not None:
             staging.copy_(tensor, non_blocking=False)
-            result = staging.numpy()
-            return result
-        result = tensor.detach().cpu().numpy()
-        return result
+            staged: np.ndarray = staging.numpy()
+            return staged
+        copied: np.ndarray = tensor.detach().cpu().numpy()
+        return copied
 
     def _gather_rows(self, logits: Any, indices: list[int], is_numpy: bool) -> list[np.ndarray]:
         """Extract only the sampled rows of a mixed bypass batch as numpy.
